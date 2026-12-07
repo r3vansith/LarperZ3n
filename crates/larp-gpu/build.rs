@@ -9,6 +9,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .debug(false)
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
