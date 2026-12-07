@@ -256,11 +256,14 @@ pub struct Api {
     pub dispatch: Dispatch,
 }
 
-/// The FidelityFX runtimes the layer can load: AMD's, and DittoSR's.
+/// The FidelityFX runtimes the layer can load: AMD's, DittoSR's,
+/// FSR 4 Community 4.1.1B, and HelixSR (HLX FSR 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Library {
     Amd,
     Ditto,
+    Fsr4Community,
+    HelixSr,
 }
 
 impl Library {
@@ -273,11 +276,13 @@ impl Library {
         match self {
             Library::Amd => "FSR",
             Library::Ditto => "DittoSR",
+            Library::Fsr4Community => "FSR 4 Community",
+            Library::HelixSr => "HelixSR",
         }
     }
 }
 
-static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static API: [OnceLock<Api>; 4] = [const { OnceLock::new() }; 4];
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api(library: Library) -> Option<&'static Api> {
@@ -361,7 +366,7 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 /// this device; Err: why it is not there. Calling again returns the first
 /// answer.
 pub fn prepare(library: Library) -> Result<String, String> {
-    static ANSWER: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
+    static ANSWER: [OnceLock<Result<String, String>>; 4] = [const { OnceLock::new() }; 4];
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
 
@@ -393,6 +398,20 @@ fn library_path(library: Library) -> Result<String, String> {
                 None => beside_exe("dittosr")?,
             };
             Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+        }
+        Library::Fsr4Community => {
+            let folder = match named("LARP_FSR4_COMMUNITY_PATH") {
+                Some(folder) => folder,
+                None => beside_exe(r"OptiScaler\FSR4_Community_4.1.1B")?,
+            };
+            Ok(format!(r"{}\amd_fidelityfx_upscaler_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+        }
+        Library::HelixSr => {
+            let folder = match named("LARP_HELIXSR_PATH") {
+                Some(folder) => folder,
+                None => beside_exe(r"OptiScaler\HelixSR")?,
+            };
+            Ok(format!(r"{}\amd_fidelityfx_upscaler_dx12.dll", folder.trim_end_matches(['\\', '/'])))
         }
     }
 }
@@ -443,5 +462,7 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+        Library::Fsr4Community => Ok(format!("FSR 4 Community {path}; upscaler versions {upscaler}")),
+        Library::HelixSr => Ok(format!("HelixSR {path}; upscaler versions {upscaler}")),
     }
 }

@@ -136,7 +136,7 @@ fn pre_exposure_override() -> Option<f32> {
 }
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
-static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
+static PREPARED: [OnceLock<Result<String, String>>; 4] = [const { OnceLock::new() }; 4];
 
 /// Makes a runtime ready ([`crate::ffx::prepare`]) and checks that it
 /// offers an upscaler on the host device. Ok: the line to print; Err: why
@@ -159,7 +159,7 @@ pub fn ready(library: ffx::Library) -> bool {
 }
 
 /// The version the last context made runs, as the runtime names it.
-static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
+static RUNNING: [Mutex<Option<String>>; 4] = [const { Mutex::new(None) }; 4];
 
 /// The version that answers: the one the last context made runs, else the
 /// newest the runtime offers (the one it picks).

@@ -305,117 +305,19 @@ fn adaptive_step(
     current
 }
 
-/// Path to `OptiScaler.ini` beside `larperzen.exe`.
-fn optiscaler_ini_path() -> Option<std::path::PathBuf> {
-    std::env::current_exe().ok().map(|exe| exe.with_file_name("OptiScaler.ini"))
-}
-
-/// Reads the current `FGNvngxReplacement` value from `bin\OptiScaler.ini`, if present.
-fn read_optiscaler_provider() -> Option<String> {
-    let path = optiscaler_ini_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut in_fg = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            in_fg = t.eq_ignore_ascii_case("[FrameGen]");
-            continue;
-        }
-        if in_fg
-            && let Some((k, v)) = t.split_once('=')
-            && k.trim().eq_ignore_ascii_case("FGNvngxReplacement")
-        {
-            return Some(v.trim().to_owned());
-        }
-    }
-    None
-}
-
-/// Syncs `FGNvngxReplacement` (and `FGOutput = DLSSG`, `DisableHudless = false`) into
-/// `bin\OptiScaler.ini` so PUNKScaler loads the chosen FG provider on next start.
+/// Stores the chosen Frame Generation provider inside LarperZen without
+/// touching `OptiScaler.ini` (keeps LarperZen F10 and PUNKScaler 100% decoupled).
 pub fn ask_fg_provider(provider: Option<&str>) {
-    let name = provider.unwrap_or("DLSSG-XeFG").trim();
+    let name = provider.unwrap_or("FakeMichau (DLSSG-XeFG)").trim();
     *held(&FG_PROVIDER) = Some(name.to_owned());
-    let Some(path) = optiscaler_ini_path() else { return };
-    let Ok(raw) = std::fs::read_to_string(&path) else { return };
-    let crlf = raw.contains("\r\n");
-    let nl = if crlf { "\r\n" } else { "\n" };
-    let mut in_fg = false;
-    let mut saw_repl = false;
-    let mut saw_out = false;
-    let mut saw_hud = false;
-    let mut out_lines: Vec<String> = Vec::with_capacity(raw.lines().count() + 4);
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            if in_fg {
-                if !saw_repl {
-                    out_lines.push(format!("FGNvngxReplacement = {name}"));
-                    saw_repl = true;
-                }
-                if !saw_out && !name.eq_ignore_ascii_case("none") {
-                    out_lines.push("FGOutput = DLSSG".to_owned());
-                    saw_out = true;
-                }
-            }
-            in_fg = t.eq_ignore_ascii_case("[FrameGen]");
-            out_lines.push(line.to_owned());
-            continue;
-        }
-        if in_fg && let Some((k, _)) = t.split_once('=') {
-            let key = k.trim();
-            if key.eq_ignore_ascii_case("FGNvngxReplacement") {
-                out_lines.push(format!("FGNvngxReplacement = {name}"));
-                saw_repl = true;
-                continue;
-            }
-            if key.eq_ignore_ascii_case("FGOutput") && !name.eq_ignore_ascii_case("none") {
-                out_lines.push("FGOutput = DLSSG".to_owned());
-                saw_out = true;
-                continue;
-            }
-            if key.eq_ignore_ascii_case("DisableHudless") {
-                out_lines.push("DisableHudless = false".to_owned());
-                saw_hud = true;
-                continue;
-            }
-        }
-        out_lines.push(line.to_owned());
-    }
-    if !saw_repl {
-        if !in_fg {
-            out_lines.push("[FrameGen]".to_owned());
-        }
-        out_lines.push(format!("FGNvngxReplacement = {name}"));
-        if !saw_out && !name.eq_ignore_ascii_case("none") {
-            out_lines.push("FGOutput = DLSSG".to_owned());
-        }
-        if !saw_hud {
-            out_lines.push("DisableHudless = false".to_owned());
-        }
-    }
-    let mut updated = out_lines.join(nl);
-    if raw.ends_with('\n') {
-        updated.push_str(nl);
-    }
-    if updated != raw {
-        match std::fs::write(&path, updated) {
-            Ok(()) => tracing::info!(provider = name, path = %path.display(), "PUNKScaler FG provider synced to OptiScaler.ini (takes effect on next start)"),
-            Err(e) => tracing::warn!(provider = name, error = %e, "could not write OptiScaler.ini"),
-        }
-    }
+    tracing::info!(provider = name, "frame generation: F10 provider selected (decoupled from OptiScaler.ini)");
 }
 
 /// Live status line for the F10 `fg_provider` option.
 pub fn fg_provider_status() -> String {
-    let active = read_optiscaler_provider();
-    let asked = held(&FG_PROVIDER).clone();
-    match (asked, active) {
-        (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => format!("OptiScaler.ini: {b} (activo en próximo inicio)"),
-        (Some(a), Some(b)) => format!("Pedido: {a} (OptiScaler.ini: {b})"),
-        (_, Some(b)) => format!("OptiScaler.ini: {b}"),
-        (Some(a), None) => format!("Pedido: {a} (sin OptiScaler.ini)"),
-        (None, None) => String::new(),
+    match held(&FG_PROVIDER).clone() {
+        Some(a) => format!("LarperZen F10: {a} (vía independiente de PUNKScaler)"),
+        None => String::new(),
     }
 }
 
@@ -2406,10 +2308,16 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        let bare = hudless.as_ref().filter(|h| {
+                            crate::mvfg::interface_ready() && {
+                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                            }
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: active_generated,
                             size,
                             format,
@@ -2420,6 +2328,14 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare) {
+                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, active_generated, size, format) {
+                                static SAID: AtomicBool = AtomicBool::new(false);
+                                if !SAID.swap(true, Relaxed) {
+                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                }
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = active_generated

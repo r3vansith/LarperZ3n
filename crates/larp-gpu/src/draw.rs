@@ -6185,9 +6185,6 @@ impl State {
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
     fn before_shown_target(&self, list: &HostList, triangle: bool) {
-        if self.depth != 0 {
-            return;
-        }
         let &[target] = self.targets.as_slice() else {
             return;
         };

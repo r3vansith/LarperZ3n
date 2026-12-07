@@ -424,11 +424,19 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
+    let (amd, ditto, fsr4c, helix) = (
+        larp_hle::ffx::Library::Amd,
+        larp_hle::ffx::Library::Ditto,
+        larp_hle::ffx::Library::Fsr4Community,
+        larp_hle::ffx::Library::HelixSr,
+    );
     for (upscaler, name, prepared) in [
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
+        (dlss::FSR4_COMM, "FSR 4 Community", larp_hle::fsr::prepare(fsr4c)),
+        (dlss::HELIX_SR, "HelixSR", larp_hle::fsr::prepare(helix)),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {

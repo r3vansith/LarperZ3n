@@ -283,8 +283,8 @@ impl Context {
         }
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
-            ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
+            _ => "?".to_owned(),
         });
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
@@ -323,10 +323,10 @@ impl Context {
         }
         let prepare = Prepare {
             header: Header::new(match self.library {
-                ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
                 // The first preparation's fields: the start of this one
                 // (module comment).
                 ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
+                _ => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
             }),
             frame,
             flags: NO_SWAP_CHAIN,
