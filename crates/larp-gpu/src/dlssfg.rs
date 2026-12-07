@@ -175,11 +175,8 @@ static TARGET_FPS: AtomicU32 = AtomicU32::new(0);
 static LAST_BASE_FPS_X10: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 XeFG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
-
-/// Last PUNKScaler NVNGX provider written from F10 (`bin\OptiScaler.ini`).
-static FG_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -303,22 +300,6 @@ fn adaptive_step(
         *hold_down = 0;
     }
     current
-}
-
-/// Stores the chosen Frame Generation provider inside LarperZen without
-/// touching `OptiScaler.ini` (keeps LarperZen F10 and PUNKScaler 100% decoupled).
-pub fn ask_fg_provider(provider: Option<&str>) {
-    let name = provider.unwrap_or("FakeMichau (DLSSG-XeFG)").trim();
-    *held(&FG_PROVIDER) = Some(name.to_owned());
-    tracing::info!(provider = name, "frame generation: F10 provider selected (decoupled from OptiScaler.ini)");
-}
-
-/// Live status line for the F10 `fg_provider` option.
-pub fn fg_provider_status() -> String {
-    match held(&FG_PROVIDER).clone() {
-        Some(a) => format!("LarperZen F10: {a} (vía independiente de PUNKScaler)"),
-        None => String::new(),
-    }
 }
 
 pub(crate) fn target_fps() -> u32 {

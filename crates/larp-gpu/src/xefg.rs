@@ -142,6 +142,7 @@ struct Active {
     current_interp: u32,
     ui_comp_on: bool,
     last_present: Option<Instant>,
+    present_done: Option<Instant>,
     ema_ms: f32,
     hold_up: u32,
     hold_down: u32,
@@ -155,6 +156,7 @@ unsafe impl Send for Active {}
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static STATE: Mutex<Option<Active>> = Mutex::new(None);
 static LIVE: AtomicBool = AtomicBool::new(false);
+static DEFERRED_TO_PUNKSCALER: AtomicBool = AtomicBool::new(false);
 static SHOWN_PER_FRAME: AtomicU32 = AtomicU32::new(1);
 static MAX_INTERP: AtomicU32 = AtomicU32::new(1);
 
@@ -294,6 +296,15 @@ pub(crate) fn wants_inputs() -> bool {
 
 /// Status string for the F10 menu when XeFG is the selected generator.
 pub(crate) fn status() -> Option<String> {
+    if crate::dlssfg::asked_generator_raw() == 5 && !live() {
+        if DEFERRED_TO_PUNKSCALER.load(Acquire) {
+            return Some(
+                "Intel XeFG cedido a PUNKScaler (evita doble SwapChain); usa XeFG en PUNKScaler o FSR/MVFG en F10"
+                    .to_owned(),
+            );
+        }
+        return Some("Intel XeFG nativo no cargado (revisa bin\\OptiScaler\\libxess_fg.dll)".to_owned());
+    }
     if !wants_present() {
         return None;
     }
@@ -308,8 +319,52 @@ pub(crate) fn status() -> Option<String> {
     }
 }
 
+/// Returns `true` when PUNKScaler (`winmm.dll` + `OptiScaler.ini`) is already
+/// configured to wrap the DXGI SwapChain with its own `XeFG` backend, so
+/// LarperZen avoids creating a nested second XeFG SwapChain on top of it.
+fn punkscaler_owns_xefg_swapchain() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(dir) = exe.parent() else { return false };
+    if !dir.join("winmm.dll").is_file() {
+        return false;
+    }
+    let Ok(ini) = std::fs::read_to_string(dir.join("OptiScaler.ini")) else {
+        return false;
+    };
+    let mut in_fg = false;
+    let mut enabled = true;
+    let mut fg_input_off = false;
+    let mut fg_output_xefg = false;
+    for raw in ini.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_fg = line[1..line.len() - 1].trim().eq_ignore_ascii_case("FrameGen");
+            continue;
+        }
+        if !in_fg {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("Enabled") && val.eq_ignore_ascii_case("false") {
+                enabled = false;
+            } else if key.eq_ignore_ascii_case("FGInput") && val.eq_ignore_ascii_case("NoFG") {
+                fg_input_off = true;
+            } else if key.eq_ignore_ascii_case("FGOutput") && val.eq_ignore_ascii_case("XeFG") {
+                fg_output_xefg = true;
+            }
+        }
+    }
+    enabled && !fg_input_off && fg_output_xefg
+}
+
 /// Creates an Intel XeFG proxy `IDXGISwapChain3` with native GPU pacing.
-/// Returns `None` if disabled (`LARP_XEFG_SWAPCHAIN=0`) or if `libxess_fg.dll` fails.
+/// Returns `None` if disabled (`LARP_XEFG_SWAPCHAIN=0`), deferred to PUNKScaler's
+/// own XeFG SwapChain, or if `libxess_fg.dll` fails.
 pub(crate) fn create_swap_chain(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -317,10 +372,19 @@ pub(crate) fn create_swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if std::env::var("LARP_XEFG_SWAPCHAIN")
+    let env = std::env::var("LARP_XEFG_SWAPCHAIN")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
-    {
+        .map(|v| v.trim().to_ascii_lowercase());
+    if env.as_deref().is_some_and(|v| matches!(v, "0" | "off" | "false")) {
+        return None;
+    }
+    let forced = env.as_deref().is_some_and(|v| matches!(v, "1" | "on" | "true"));
+    if !forced && punkscaler_owns_xefg_swapchain() {
+        DEFERRED_TO_PUNKSCALER.store(true, Release);
+        tracing::info!(
+            "Intel XeFG: PUNKScaler already owns the XeFG SwapChain (OptiScaler.ini FGOutput=XeFG); \
+             keeping plain DXGI SwapChain to avoid nested XeFG collision (set LARP_XEFG_SWAPCHAIN=1 to force)"
+        );
         return None;
     }
     let api = match api() {
@@ -406,6 +470,7 @@ pub(crate) fn create_swap_chain(
         current_interp: final_max,
         ui_comp_on: false,
         last_present: None,
+        present_done: None,
         ema_ms: 33.3,
         hold_up: 0,
         hold_down: 0,
@@ -463,6 +528,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource)
         .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0)
         .unwrap_or(33.3)
         .clamp(2.0, 200.0);
+    // Render time excludes time spent blocked inside XeFG's own `Present()` pacing,
+    // preventing the self-referential latency/stutter feedback loop above 2x.
+    let render_ms = st
+        .present_done
+        .map(|done| now.duration_since(done).as_secs_f32() * 1000.0)
+        .unwrap_or(dt_ms)
+        .clamp(1.0, 200.0);
     st.last_present = Some(now);
     st.ema_ms = st.ema_ms * 0.85 + dt_ms * 0.15;
 
@@ -496,12 +568,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource)
             if rc == XEFG_SUCCESS {
                 st.current_interp = desired;
                 tracing::info!(interpolated = desired, multiplier = format_args!("{}x", desired + 1), "Intel XeFG: interpolation count updated");
+            } else {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(rc, desired, "Intel XeFG: xefgSwapChainSetNumInterpolatedFrames failed");
+                }
             }
         }
     }
 
     let present_id = (frame as u32).max(1);
-    let _ = unsafe { (api.set_present_id)(st.handle, present_id) };
+    let rc_pid = unsafe { (api.set_present_id)(st.handle, present_id) };
+    if rc_pid != XEFG_SUCCESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(rc = rc_pid, present_id, "Intel XeFG: xefgSwapChainSetPresentId failed");
+        }
+    }
 
     let mv_scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let constants = FrameConstants {
@@ -512,9 +595,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource)
         mv_scale_x: mv_scale(f.vectors_scale()[0]),
         mv_scale_y: mv_scale(f.vectors_scale()[1]),
         reset_history: u32::from(f.reset()),
-        frame_render_time: dt_ms,
+        frame_render_time: render_ms,
     };
-    let _ = unsafe { (api.tag_constants)(st.handle, present_id, &constants) };
+    let rc_const = unsafe { (api.tag_constants)(st.handle, present_id, &constants) };
+    if rc_const != XEFG_SUCCESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(rc = rc_const, present_id, "Intel XeFG: xefgSwapChainTagFrameConstants failed");
+        }
+    }
 
     let depth_res = ResourceData {
         kind: RES_DEPTH,
@@ -532,8 +621,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource)
         resource: f.vectors.as_raw(),
         incoming_state: STATE_NON_PIXEL_SR,
     };
-    let _ = unsafe { (api.tag_resource)(st.handle, std::ptr::null_mut(), present_id, &depth_res) };
-    let _ = unsafe { (api.tag_resource)(st.handle, std::ptr::null_mut(), present_id, &mv_res) };
+    let rc_depth = unsafe { (api.tag_resource)(st.handle, std::ptr::null_mut(), present_id, &depth_res) };
+    let rc_mv = unsafe { (api.tag_resource)(st.handle, std::ptr::null_mut(), present_id, &mv_res) };
+    if rc_depth != XEFG_SUCCESS || rc_mv != XEFG_SUCCESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(rc_depth, rc_mv, present_id, "Intel XeFG: xefgSwapChainD3D12TagFrameResource (depth/mv) failed");
+        }
+    }
 
     let has_hudless = if let Some(h) = hudless {
         let hud_res = ResourceData {
@@ -544,12 +639,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource)
             resource: h.as_raw(),
             incoming_state: STATE_COPY_DEST,
         };
-        let _ = unsafe { (api.tag_resource)(st.handle, std::ptr::null_mut(), present_id, &hud_res) };
+        let rc_hud = unsafe { (api.tag_resource)(st.handle, std::ptr::null_mut(), present_id, &hud_res) };
+        if rc_hud != XEFG_SUCCESS {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(rc = rc_hud, present_id, "Intel XeFG: xefgSwapChainD3D12TagFrameResource (hudless) failed");
+            }
+        }
         st.kept_hudless.push(h);
         if st.kept_hudless.len() > 4 {
             st.kept_hudless.remove(0);
         }
-        true
+        rc_hud == XEFG_SUCCESS
     } else {
         false
     };
@@ -584,4 +685,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource)
         }
     }
     SHOWN_PER_FRAME.store(if st.enabled { st.current_interp + 1 } else { 1 }, Relaxed);
+}
+
+/// Called immediately after `swap_chain.Present(...)` returns so the next frame's
+/// `frameRenderTime` excludes XeFG's own GPU pacing block.
+pub(crate) fn after_present() {
+    if !live() {
+        return;
+    }
+    if let Ok(mut slot) = STATE.lock() {
+        if let Some(st) = slot.as_mut() {
+            st.present_done = Some(Instant::now());
+        }
+    }
 }

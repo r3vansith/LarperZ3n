@@ -48,10 +48,8 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR.
+    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeFG.
     FrameGenerator,
-    /// PUNKScaler NVNGX replacement synced to `bin\OptiScaler.ini` (`FGNvngxReplacement`).
-    FgProvider,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -86,8 +84,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::FgProvider => Some("DLSSG-XeFG"),
+            Target::FrameGenerator => Some("DLSS / Intel XeFG / AMD FSR (auto)"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -110,7 +107,6 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::FgProvider
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -407,33 +403,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "Motor de generación de frames en F10: Intel XeFG nativo (xefg, GPU-paced, multi-frame en AMD/Intel/NVIDIA), NVIDIA DLSS, AMD FSR (2x), MVFG (hasta 6x) o DittoSR. En default usa DLSS si existe NGX, si no Intel XeFG nativo, si no FSR.",
+        about: "Motor de generación de fotogramas en F10: xefg (Intel XeFG nativo GPU-paced, hasta 6x), fsr (AMD FSR 4.0.2, 2x), mvfg (hasta 6x), dlss (NVIDIA NGX) o ditto. En Por defecto elige automático (XeFG si está disponible, si no DLSS, si no FSR).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xefg", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
-    },
-    Setting {
-        key: "fg_provider",
-        page: Page::Picture,
-        label: "FG provider (LarperZen)",
-        about: "Proveedor de Frame Generation de LarperZen (independiente de PUNKScaler/OptiScaler.ini): FakeMichau (DLSSG-XeFG), Intel XeFG (Nativo), Intel XeMFG XMX, OpenFG (RDNA 4), HelixSR-FG, Apex Neural Rendering FG, Nukem (dlssg-to-fsr3), Artur (DLSS Enabler), FFX / FSR FG, Combo o none.",
-        target: Target::FgProvider,
-        choices: &[
-            c("FakeMichau (DLSSG-XeFG)", 1.0),
-            c("Intel XeFG (Nativo)", 2.0),
-            c("Intel XeMFG XMX", 3.0),
-            c("OpenFG (RDNA 4)", 4.0),
-            c("HelixSR-FG", 5.0),
-            c("Apex Neural Rendering FG", 6.0),
-            c("Nukem (dlssg-to-fsr3)", 7.0),
-            c("Artur (DLSS Enabler)", 8.0),
-            c("FFX / FSR FG", 9.0),
-            c("Combo", 10.0),
-            c("none", 0.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_FG_PROVIDER"),
     },
     Setting {
         key: "reflex",

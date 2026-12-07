@@ -64,6 +64,10 @@ pub(crate) fn wanted() -> bool {
 /// The host textures of the last presents (their addresses): the textures
 /// the title presents (it has two, in turn).
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+/// Draws recorded into each `SHOWN` slot since its last present, so we can
+/// detect the 2nd full-screen pass (UI composite) on builds whose shader hashes
+/// differ from [`INTERFACE_COMPOSITE`] without ever copying a stale frame.
+static SHOWN_DRAWS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
@@ -121,12 +125,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
+    let Some(slot) = SHOWN.iter().position(|s| s.load(Ordering::Relaxed) == shown) else {
         return;
-    }
-    let composite = (triangle
-        && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash)))
-        || pipeline.state.contains("blend true");
+    };
+    let draw_index = SHOWN_DRAWS[slot].fetch_add(1, Ordering::Relaxed);
+    let hash_match = triangle
+        && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    // Capture right before the UI composite pass:
+    // - Explicit INTERFACE_COMPOSITE hash match, OR
+    // - Any alpha-blended UI pass after the scene has been drawn (`draw_index >= 1`), OR
+    // - The 2nd full-screen pass (`triangle && draw_index == 1`) on builds like GTA VI 1.0.2.1
+    //   where the UI composite runs with `blend false` and different shader hashes.
+    let composite = hash_match || (draw_index >= 1 && (pipeline.state.contains("blend true") || triangle));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -139,6 +149,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
                 triangle,
+                draw_index,
                 hashes = ?hashes,
                 after_the_copy_in_its_list = list.hudless() != 0,
                 "frame generation: this pipeline draws into the texture the title presents (the scene's \
@@ -288,9 +299,14 @@ pub(crate) fn submitted(id: u64) {
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
-    }
+    let slot = if let Some(i) = SHOWN.iter().position(|s| s.load(Ordering::Relaxed) == shown_addr) {
+        i
+    } else {
+        let i = SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len();
+        SHOWN[i].store(shown_addr, Ordering::Relaxed);
+        i
+    };
+    SHOWN_DRAWS[slot].store(0, Ordering::Relaxed);
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);

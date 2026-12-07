@@ -822,12 +822,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             }
             .to_owned()
         }
-        When::Start(why) => {
-            if def.target == Target::FgProvider {
-                super::ours(def.target, to.map(|i| def.choices[i].value));
-            }
-            format!("at the next start ({why})")
-        }
+        When::Start(why) => format!("at the next start ({why})"),
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
