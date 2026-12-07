@@ -2888,6 +2888,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Inputs);
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -3034,6 +3035,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Bind);
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -4028,24 +4030,27 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
-                // More than the host runs in one dimension: in parts.
-                // SAFETY: an open list with everything set; the parameter
-                // and dword are the pipeline's.
-                unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+        {
+            let _prof = crate::drawprof::span(crate::drawprof::Bucket::D3dDraw);
+            match group_base(p) {
+                Some((param, dword)) if x > crate::indirect::PART => {
+                    // More than the host runs in one dimension: in parts.
+                    // SAFETY: an open list with everything set; the parameter
+                    // and dword are the pipeline's.
+                    unsafe {
+                        let mut base = 0;
+                        while base < x {
+                            list.list.SetComputeRoot32BitConstant(param, base, dword);
+                            list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                            base += crate::indirect::PART;
+                        }
+                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    self.sent.forget(true, param);
                 }
-                self.sent.forget(true, param);
+                // SAFETY: an open list with everything set.
+                _ => unsafe { list.list.Dispatch(x, y, z) },
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -4863,7 +4868,10 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    {
+                        let _prof = crate::drawprof::span(crate::drawprof::Bucket::D3dDraw);
+                        unsafe { l6.DispatchMesh(x, 1, 1) };
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -4977,6 +4985,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Tables);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -6241,10 +6250,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            {
+                let _prof = crate::drawprof::span(crate::drawprof::Bucket::D3dDraw);
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -6529,10 +6541,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            {
+                let _prof = crate::drawprof::span(crate::drawprof::Bucket::D3dDraw);
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);

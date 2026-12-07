@@ -156,7 +156,11 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = {
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::MutexLock);
+        state.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -899,6 +903,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    let _prof = crate::drawprof::span(crate::drawprof::Bucket::CloseReset);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -911,6 +916,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    let _prof = crate::drawprof::span(crate::drawprof::Bucket::CloseReset);
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1021,6 +1027,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1951,6 +1958,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
+    let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
@@ -2080,13 +2088,16 @@ mod state {
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2095,6 +2106,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2105,6 +2117,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2117,6 +2130,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
@@ -2124,12 +2138,14 @@ mod state {
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
@@ -2154,26 +2170,31 @@ mod state {
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -2184,6 +2205,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2202,6 +2224,7 @@ mod state {
         depth: *const u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: targets");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::Setters);
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
@@ -2246,6 +2269,7 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::DrawTotal);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
@@ -2253,11 +2277,13 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::DrawTotal);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::DrawTotal);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
@@ -2265,6 +2291,7 @@ mod state {
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::DrawTotal);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2283,6 +2310,7 @@ mod state {
         _payload: u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::DrawTotal);
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2300,6 +2328,7 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
+        let _prof = crate::drawprof::span(crate::drawprof::Bucket::DrawTotal);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
