@@ -168,9 +168,18 @@ impl Generator {
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
+/// Dynamic Target FPS asked for (`0` = fixed multiplier mode, `30..=240` = adaptive MFG).
+static TARGET_FPS: AtomicU32 = AtomicU32::new(0);
+
+/// Smoothed real title FPS × 10 (for live F10 status display while adaptive MFG runs).
+static LAST_BASE_FPS_X10: AtomicU32 = AtomicU32::new(0);
+
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
 /// 4 DittoSR, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+
+/// Last PUNKScaler NVNGX provider written from F10 (`bin\OptiScaler.ini`).
+static FG_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -241,12 +250,173 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
-/// Asks for `count` frames generated to each of the title's (0: off), from
-/// any thread at any time; taken at the title's next present. What will be
-/// generated: `count` within what [`offered`] says, 0 where it offers none.
+/// Asks for `count` frames generated to each of the title's (0: off, 1..=5: fixed 2x..6x,
+/// or `>= 30`: Dynamic Target FPS adaptive MFG), from any thread at any time; taken at the
+/// title's next present. What will be generated: count within what [`offered`] says, 0 where
+/// it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    if count >= 30 {
+        let target = count.clamp(30, 240);
+        TARGET_FPS.store(target, Relaxed);
+        let seed = GENERATED_EACH.load(Relaxed).clamp(1, MOST_GENERATED);
+        ASKED.store(seed, Relaxed);
+        tracing::info!(target_fps = target, seed_each = seed, "frame generation: Dynamic Target FPS requested");
+    } else {
+        TARGET_FPS.store(0, Relaxed);
+        ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    }
     wanted().1
+}
+
+/// Computes the next adaptive `generated_each` (`1..=most`) for Dynamic Target FPS
+/// using asymmetric hysteresis (steps up quickly on drops, steps down only after
+/// sustained headroom so the multiplier never oscillates).
+fn adaptive_step(
+    current: u32,
+    most: u32,
+    target_fps: u32,
+    ema_ms: f32,
+    hold_up: &mut u32,
+    hold_down: &mut u32,
+) -> u32 {
+    let most = most.clamp(1, MOST_GENERATED);
+    let current = current.clamp(1, most);
+    let base_fps = 1000.0 / ema_ms.max(1.0);
+    let target = target_fps as f32;
+    let delivered = base_fps * (current + 1) as f32;
+    if current < most && delivered < target * 0.94 {
+        *hold_down = 0;
+        *hold_up += 1;
+        if *hold_up >= 8 {
+            *hold_up = 0;
+            return (current + 1).min(most);
+        }
+    } else if current > 1 && base_fps * (current as f32) >= target * 1.08 {
+        *hold_up = 0;
+        *hold_down += 1;
+        if *hold_down >= 36 {
+            *hold_down = 0;
+            return (current - 1).max(1);
+        }
+    } else {
+        *hold_up = 0;
+        *hold_down = 0;
+    }
+    current
+}
+
+/// Path to `OptiScaler.ini` beside `larperzen.exe`.
+fn optiscaler_ini_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok().map(|exe| exe.with_file_name("OptiScaler.ini"))
+}
+
+/// Reads the current `FGNvngxReplacement` value from `bin\OptiScaler.ini`, if present.
+fn read_optiscaler_provider() -> Option<String> {
+    let path = optiscaler_ini_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut in_fg = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_fg = t.eq_ignore_ascii_case("[FrameGen]");
+            continue;
+        }
+        if in_fg
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("FGNvngxReplacement")
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Syncs `FGNvngxReplacement` (and `FGOutput = DLSSG`, `DisableHudless = false`) into
+/// `bin\OptiScaler.ini` so PUNKScaler loads the chosen FG provider on next start.
+pub fn ask_fg_provider(provider: Option<&str>) {
+    let name = provider.unwrap_or("DLSSG-XeFG").trim();
+    *held(&FG_PROVIDER) = Some(name.to_owned());
+    let Some(path) = optiscaler_ini_path() else { return };
+    let Ok(raw) = std::fs::read_to_string(&path) else { return };
+    let crlf = raw.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let mut in_fg = false;
+    let mut saw_repl = false;
+    let mut saw_out = false;
+    let mut saw_hud = false;
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw.lines().count() + 4);
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if in_fg {
+                if !saw_repl {
+                    out_lines.push(format!("FGNvngxReplacement = {name}"));
+                    saw_repl = true;
+                }
+                if !saw_out && !name.eq_ignore_ascii_case("none") {
+                    out_lines.push("FGOutput = DLSSG".to_owned());
+                    saw_out = true;
+                }
+            }
+            in_fg = t.eq_ignore_ascii_case("[FrameGen]");
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_fg && let Some((k, _)) = t.split_once('=') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("FGNvngxReplacement") {
+                out_lines.push(format!("FGNvngxReplacement = {name}"));
+                saw_repl = true;
+                continue;
+            }
+            if key.eq_ignore_ascii_case("FGOutput") && !name.eq_ignore_ascii_case("none") {
+                out_lines.push("FGOutput = DLSSG".to_owned());
+                saw_out = true;
+                continue;
+            }
+            if key.eq_ignore_ascii_case("DisableHudless") {
+                out_lines.push("DisableHudless = false".to_owned());
+                saw_hud = true;
+                continue;
+            }
+        }
+        out_lines.push(line.to_owned());
+    }
+    if !saw_repl {
+        if !in_fg {
+            out_lines.push("[FrameGen]".to_owned());
+        }
+        out_lines.push(format!("FGNvngxReplacement = {name}"));
+        if !saw_out && !name.eq_ignore_ascii_case("none") {
+            out_lines.push("FGOutput = DLSSG".to_owned());
+        }
+        if !saw_hud {
+            out_lines.push("DisableHudless = false".to_owned());
+        }
+    }
+    let mut updated = out_lines.join(nl);
+    if raw.ends_with('\n') {
+        updated.push_str(nl);
+    }
+    if updated != raw {
+        match std::fs::write(&path, updated) {
+            Ok(()) => tracing::info!(provider = name, path = %path.display(), "PUNKScaler FG provider synced to OptiScaler.ini (takes effect on next start)"),
+            Err(e) => tracing::warn!(provider = name, error = %e, "could not write OptiScaler.ini"),
+        }
+    }
+}
+
+/// Live status line for the F10 `fg_provider` option.
+pub fn fg_provider_status() -> String {
+    let active = read_optiscaler_provider();
+    let asked = held(&FG_PROVIDER).clone();
+    match (asked, active) {
+        (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => format!("OptiScaler.ini: {b} (activo en próximo inicio)"),
+        (Some(a), Some(b)) => format!("Pedido: {a} (OptiScaler.ini: {b})"),
+        (_, Some(b)) => format!("OptiScaler.ini: {b}"),
+        (Some(a), None) => format!("Pedido: {a} (sin OptiScaler.ini)"),
+        (None, None) => String::new(),
+    }
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -281,8 +451,30 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return larp_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
-    let count = asked.min(most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
+    let target_fps = TARGET_FPS.load(Relaxed);
+    let count = if target_fps > 0 {
+        generated_each().clamp(1, most)
+    } else {
+        asked.min(most)
+    };
+    let mut said = if target_fps > 0 && running() == Some(generator) && generated_each() > 0 {
+        let base_x10 = LAST_BASE_FPS_X10.load(Relaxed);
+        let mult = count + 1;
+        if base_x10 > 0 {
+            let base = base_x10 as f32 / 10.0;
+            let est = (base * mult as f32).round() as u32;
+            format!(
+                "{} Auto {} FPS: {}x (base {:.1} -> ~{} fps)",
+                generator.name(),
+                target_fps,
+                mult,
+                base,
+                est
+            )
+        } else {
+            format!("{} Auto {} FPS: {}x", generator.name(), target_fps, mult)
+        }
+    } else if (running(), generated_each()) != (Some(generator), count) {
         larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
@@ -292,7 +484,7 @@ pub fn status() -> String {
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
         }
     };
-    if asked > most {
+    if target_fps == 0 && asked > most {
         said.push(' ');
         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
@@ -323,7 +515,14 @@ fn asked() -> u32 {
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
     match offered_by(generator) {
-        Ok(most) if can(generator) => (generator, asked().min(most)),
+        Ok(most) if can(generator) => {
+            if TARGET_FPS.load(Relaxed) > 0 {
+                let cur = GENERATED_EACH.load(Relaxed).clamp(1, most);
+                (generator, cur)
+            } else {
+                (generator, asked().min(most))
+            }
+        }
         _ => (generator, 0),
     }
 }
@@ -1213,6 +1412,11 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// Smoothed real title frame time in milliseconds (for Dynamic Target FPS).
+    ema_ms: f32,
+    /// Consecutive frames requesting an adaptive step up / step down (hysteresis).
+    hold_up: u32,
+    hold_down: u32,
     failures: u32,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
@@ -1257,6 +1461,9 @@ impl Presenting {
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
+            ema_ms: 33.333,
+            hold_up: 0,
+            hold_down: 0,
             failures: 0,
             anchor: None,
         })
@@ -1967,7 +2174,7 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let mut each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         return false;
     }
@@ -1987,6 +2194,27 @@ pub(crate) fn present(
         // not double the next frame's steps.
         let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
+        let ms = step.as_secs_f32() * 1000.0;
+        p.ema_ms = p.ema_ms * 0.90 + ms * 0.10;
+        LAST_BASE_FPS_X10.store((10_000.0 / p.ema_ms.max(1.0)).round() as u32, Relaxed);
+    }
+    let target_fps = TARGET_FPS.load(Relaxed);
+    let max_each = offered_by(generator).unwrap_or(each).clamp(1, MOST_GENERATED);
+    if target_fps > 0 {
+        let next = adaptive_step(each, max_each, target_fps, p.ema_ms, &mut p.hold_up, &mut p.hold_down);
+        if next != each {
+            each = next;
+            GENERATED_EACH.store(each, Relaxed);
+            tracing::info!(
+                generated_each = each,
+                multiplier = each + 1,
+                target_fps,
+                base_fps = format_args!("{:.1}", 1000.0 / p.ema_ms.max(1.0)),
+                "{} frame generation: adaptive step -> {}x",
+                generator.name(),
+                each + 1
+            );
+        }
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2046,7 +2274,8 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let alloc_count = if target_fps > 0 { max_each as usize } else { each as usize };
+    let Some(pictures) = p.pictures_for(size, format, alloc_count, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2096,8 +2325,8 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
+                let active_generated = &pictures.generated[..each as usize];
+                let to_write: Vec<_> = active_generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
@@ -2181,7 +2410,7 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
-                            outputs: &pictures.generated,
+                            outputs: active_generated,
                             size,
                             format,
                             render: inputs.vectors_size,
@@ -2193,8 +2422,7 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
+                let to_show: Vec<_> = active_generated
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();

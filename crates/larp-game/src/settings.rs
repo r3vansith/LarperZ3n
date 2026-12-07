@@ -48,8 +48,10 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR.
     FrameGenerator,
+    /// PUNKScaler NVNGX replacement synced to `bin\OptiScaler.ini` (`FGNvngxReplacement`).
+    FgProvider,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -85,6 +87,7 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FgProvider => Some("DLSSG-XeFG"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -107,6 +110,7 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FgProvider
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -374,9 +378,20 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: fixed 2x-6x, or Dynamic Target FPS (auto 60/90/120/144) that adapts the multiplier smoothly on the fly with hysteresis. Needs DLSS, FSR or DittoSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+        choices: &[
+            c("off", 0.0),
+            c("2x", 1.0),
+            c("3x", 2.0),
+            c("4x", 3.0),
+            c("5x", 4.0),
+            c("6x", 5.0),
+            c("auto 60", 60.0),
+            c("auto 90", 90.0),
+            c("auto 120", 120.0),
+            c("auto 144", 144.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -384,11 +399,30 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (or PUNKScaler NVNGX provider), AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "fg_provider",
+        page: Page::Picture,
+        label: "FG provider (PUNKScaler)",
+        about: "NVNGX replacement loaded by PUNKScaler (winmm.dll) when Frame generator is DLSS: DLSSG-XeFG (FakeMichau, up to 6x), openfg (RDNA 4), XeMFG XMX, HelixSR-FG, Apex NR, nukems, ffx or none. Writes bin\\OptiScaler.ini automatically; takes effect on next start.",
+        target: Target::FgProvider,
+        choices: &[
+            c("DLSSG-XeFG", 1.0),
+            c("openfg", 2.0),
+            c("XeMFG XMX", 3.0),
+            c("HelixSR-FG", 4.0),
+            c("Apex Neural Rendering FG", 5.0),
+            c("nukems", 6.0),
+            c("ffx", 7.0),
+            c("none", 0.0),
+        ],
+        when: When::Start("PUNKScaler loads the selected NVNGX FG provider when the game starts"),
+        env: Some("LARP_FG_PROVIDER"),
     },
     Setting {
         key: "reflex",
