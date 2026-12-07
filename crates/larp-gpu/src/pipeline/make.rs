@@ -2124,7 +2124,7 @@ fn guard_start() {
         // Only AMD's D3D12 compiler is known to crash so (#208): with no
         // `amdxc64.dll` in the process (other vendors, Wine/vkd3d) nothing
         // is caught, and where it is loaded only faults inside it are.
-        let Some((base, end)) = amdxc_range() else {
+        let Some((base, end, module_path)) = amdxc_range() else {
             tracing::info!("the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)");
             return;
         };
@@ -2146,7 +2146,12 @@ fn guard_start() {
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
-        tracing::info!("the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD=0: not)");
+        tracing::info!(
+            module = %module_path,
+            base = format_args!("{base:#x}"),
+            size_mb = (end - base) >> 20,
+            "the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD=0: not)"
+        );
     });
 }
 
@@ -2155,11 +2160,85 @@ fn guard_start() {
 static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
 static AMDXC_END: AtomicU64 = AtomicU64::new(0);
 
-/// The range `amdxc64.dll` is mapped at, if it is loaded.
-fn amdxc_range() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+fn is_amdxc_path(path: &str) -> bool {
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("amdxc64.dll"))
+}
+
+fn pick_amdxc_module(candidates: impl IntoIterator<Item = (String, u64, u32)>) -> Option<(u64, u64, String)> {
+    candidates
+        .into_iter()
+        .filter(|(path, base, size)| *base != 0 && *size != 0 && is_amdxc_path(path))
+        .max_by_key(|(_, _, size)| *size)
+        .map(|(path, base, size)| (base, base + u64::from(size), path))
+}
+
+/// The range the real `amdxc64.dll` compiler is mapped at, if it is loaded.
+///
+/// Proxy DLLs (such as OptiScaler/PUNKScaler `winmm.dll`) can pre-load and pin
+/// the ~124 KiB `System32\amdxc64.dll` stub (`amdxcstub64.dll`) before
+/// `D3D12CreateDevice`, placing it first in PEB load order while D3D12 loads
+/// the real ~135 MiB `DriverStore\...\amdxc64.dll` separately. Calling
+/// `GetModuleHandleW("amdxc64.dll")` only returns the first match (the stub),
+/// leaving the VEH RIP range aimed at the wrong DLL. Enumerating all loaded
+/// modules and picking the largest `amdxc64.dll` targets the real compiler.
+fn amdxc_range() -> Option<(u64, u64, String)> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::ProcessStatus::{
+        EnumProcessModules, K32GetModuleInformation, MODULEINFO,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle requiring no close.
+    let process = unsafe { GetCurrentProcess() };
+    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 512];
+    let mut needed = 0u32;
+    let enumerated = loop {
+        let cap_bytes = (modules.len() * std::mem::size_of::<HMODULE>()) as u32;
+        // SAFETY: `modules` is writable for `cap_bytes` bytes.
+        if unsafe { EnumProcessModules(process, modules.as_mut_ptr(), cap_bytes, &mut needed) } == 0 {
+            break false;
+        }
+        let count = (needed as usize) / std::mem::size_of::<HMODULE>();
+        if count <= modules.len() {
+            modules.truncate(count);
+            break true;
+        }
+        modules.resize(count, std::ptr::null_mut());
+    };
+
+    if enumerated {
+        let mut path_buf = [0u16; 1024];
+        let mut candidates = Vec::new();
+        for module in modules {
+            if module.is_null() {
+                continue;
+            }
+            // SAFETY: `path_buf` is writable for `path_buf.len()` UTF-16 units.
+            let len = unsafe { GetModuleFileNameW(module, path_buf.as_mut_ptr(), path_buf.len() as u32) } as usize;
+            if len == 0 || len >= path_buf.len() {
+                continue;
+            }
+            let path = String::from_utf16_lossy(&path_buf[..len]);
+            if !is_amdxc_path(&path) {
+                continue;
+            }
+            let mut info: MODULEINFO = unsafe { std::mem::zeroed() };
+            // SAFETY: `module` is a live handle in this process; `info` matches `MODULEINFO`.
+            if unsafe {
+                K32GetModuleInformation(process, module, &mut info, std::mem::size_of::<MODULEINFO>() as u32)
+            } != 0
+            {
+                candidates.push((path, info.lpBaseOfDll as u64, info.SizeOfImage));
+            }
+        }
+        if let Some(found) = pick_amdxc_module(candidates) {
+            return Some(found);
+        }
+    }
+
     let name: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
     // SAFETY: a NUL-terminated name; the module, if found, stays loaded with
     // the device, and the query only fills `info`.
@@ -2169,11 +2248,11 @@ fn amdxc_range() -> Option<(u64, u64)> {
             return None;
         }
         let mut info: MODULEINFO = std::mem::zeroed();
-        if K32GetModuleInformation(GetCurrentProcess(), module, &mut info, std::mem::size_of::<MODULEINFO>() as u32) == 0 {
+        if K32GetModuleInformation(process, module, &mut info, std::mem::size_of::<MODULEINFO>() as u32) == 0 {
             return None;
         }
         let base = info.lpBaseOfDll as u64;
-        Some((base, base + u64::from(info.SizeOfImage)))
+        Some((base, base + u64::from(info.SizeOfImage), "amdxc64.dll".to_owned()))
     }
 }
 
@@ -2738,5 +2817,34 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn pick_amdxc_module_prefers_driverstore_compiler_over_system32_stub() {
+        let picked = pick_amdxc_module([
+            (r"C:\Windows\System32\amdxc64.dll".to_owned(), 0x7ffd_1000_0000, 0x1_f000),
+            (
+                r"C:\Windows\System32\DriverStore\FileRepository\u0206168.inf_amd64\B026806\amdxcffx64.dll".to_owned(),
+                0x7ffc_8000_0000,
+                0x900_0000,
+            ),
+            (
+                r"C:\Windows\System32\DriverStore\FileRepository\u0206168.inf_amd64\B026806\AMDXC64.DLL".to_owned(),
+                0x7ffc_931e_0000,
+                0x878_c000,
+            ),
+        ]);
+        assert_eq!(
+            picked,
+            Some((
+                0x7ffc_931e_0000,
+                0x7ffc_931e_0000 + 0x878_c000,
+                r"C:\Windows\System32\DriverStore\FileRepository\u0206168.inf_amd64\B026806\AMDXC64.DLL".to_owned(),
+            ))
+        );
+        assert_eq!(
+            pick_amdxc_module([(r"C:\Windows\System32\amdxcffx64.dll".to_owned(), 0x1000, 0x2000)]),
+            None
+        );
     }
 }
