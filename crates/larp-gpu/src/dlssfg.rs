@@ -321,13 +321,36 @@ pub fn fg_provider_status() -> String {
     }
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
+pub(crate) fn target_fps() -> u32 {
+    TARGET_FPS.load(Relaxed)
+}
+
+pub(crate) fn asked_generator_raw() -> u32 {
+    ASKED_GENERATOR.load(Relaxed)
+}
+
+pub(crate) fn dlss_available() -> bool {
+    can(Generator::Dlss)
+}
+
+pub(crate) fn adaptive_step_pub(
+    current: u32,
+    most: u32,
+    target_fps: u32,
+    ema_ms: f32,
+    hold_up: &mut u32,
+    hold_down: &mut u32,
+) -> u32 {
+    adaptive_step(current, most, target_fps, ema_ms, hold_up, hold_down)
+}
+
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeFG; `None`: the
+/// default, DLSS where it can generate, else XeFG, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -342,6 +365,9 @@ pub fn status() -> String {
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
+        return said;
+    }
+    if let Some(said) = crate::xefg::status() {
         return said;
     }
     let (generator, most) = match offered() {
@@ -974,8 +1000,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline (`crate::slfg`) and Intel XeFG (`crate::xefg`) tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2676,6 +2702,51 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
+    /// The frame's jitter, in render pixels.
+    pub(crate) fn jitter(&self) -> [f32; 2] {
+        self.jitter
+    }
+
+    /// The scale of the motion vectors, as passed to the upscaler.
+    pub(crate) fn vectors_scale(&self) -> [f32; 2] {
+        self.vectors_scale
+    }
+
+    /// Whether the generated frames' history starts anew.
+    pub(crate) fn reset(&self) -> bool {
+        self.reset
+    }
+
+    /// Whether the depth is inverted (reverse-`Z`).
+    pub(crate) fn depth_inverted(&self) -> bool {
+        self.depth_inverted
+    }
+
+    /// Whether the motion vectors are jittered.
+    pub(crate) fn vectors_jittered(&self) -> bool {
+        self.vectors_jittered
+    }
+
+    pub(crate) fn view_matrix_flat(&self) -> [f32; 16] {
+        let m = single(&self.view.from_world);
+        [
+            m[0][0], m[0][1], m[0][2], m[0][3],
+            m[1][0], m[1][1], m[1][2], m[1][3],
+            m[2][0], m[2][1], m[2][2], m[2][3],
+            m[3][0], m[3][1], m[3][2], m[3][3],
+        ]
+    }
+
+    pub(crate) fn proj_matrix_flat(&self) -> [f32; 16] {
+        let m = single(&self.view.to_clip);
+        [
+            m[0][0], m[0][1], m[0][2], m[0][3],
+            m[1][0], m[1][1], m[1][2], m[1][3],
+            m[2][0], m[2][1], m[2][2], m[2][3],
+            m[3][0], m[3][1], m[3][2], m[3][3],
+        ]
+    }
+
     /// Streamline's common constants of the frame. As Darner gives them
     /// (which shows generated frames under Proton): the jitter in render
     /// pixels as the title's upscaler takes it, and the motion vector scale
