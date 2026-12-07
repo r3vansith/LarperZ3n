@@ -1002,6 +1002,13 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    // LarperZen v0.1.1 fix: when AMD's amdxc64 compiler guard is active, never
+    // compile inline on an unguarded title thread (make_here); leave it to a
+    // guarded worker thread so mdxc64.dll access violations are caught and
+    // recorded in warm-bad.txt instead of crashing the game.
+    if guard_on() && AMDXC_END.load(Ordering::Acquire) != 0 {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -1640,8 +1647,8 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// physical RAM so concurrent D3D12 driver compiles (~400â€“600 MB working set each)
+/// do not exhaust system memory or thrash the pagefile on 16â€“32 GiB PCs.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
