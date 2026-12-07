@@ -116,6 +116,8 @@ type FnSetEnabled = unsafe extern "C" fn(Handle, u32) -> i32;
 type FnSetPresentId = unsafe extern "C" fn(Handle, u32) -> i32;
 type FnSetNumInterp = unsafe extern "C" fn(Handle, u32) -> i32;
 type FnSetUiComp = unsafe extern "C" fn(Handle, u32) -> i32;
+type FnSetLatencyReduction = unsafe extern "C" fn(Handle, *mut c_void) -> i32;
+type FnXellCreateContext = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
 
 struct Api {
     get_properties: FnGetProperties,
@@ -128,6 +130,8 @@ struct Api {
     set_present_id: FnSetPresentId,
     set_num_interp: Option<FnSetNumInterp>,
     set_ui_comp: Option<FnSetUiComp>,
+    set_latency_reduction: Option<FnSetLatencyReduction>,
+    xell_create_context: Option<FnXellCreateContext>,
     version: String,
 }
 
@@ -225,6 +229,24 @@ fn api() -> Result<&'static Api, &'static str> {
                 set_ui_comp: export(m, c"xefgSwapChainSetUiCompositionState")
                     .ok()
                     .map(|p| std::mem::transmute(p)),
+                set_latency_reduction: export(m, c"xefgSwapChainSetLatencyReduction")
+                    .ok()
+                    .map(|p| std::mem::transmute(p)),
+                xell_create_context: std::path::Path::new(&path)
+                    .parent()
+                    .map(|d| d.join("libxell.dll"))
+                    .filter(|p| p.is_file())
+                    .and_then(|p| {
+                        let wl = wide(&p.display().to_string());
+                        let lm = LoadLibraryExW(wl.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+                        if lm.is_null() {
+                            None
+                        } else {
+                            export(lm as usize, c"xellD3D12CreateContext")
+                                .ok()
+                                .map(|fn_ptr| std::mem::transmute::<usize, FnXellCreateContext>(fn_ptr))
+                        }
+                    }),
                 version,
             }
         };
@@ -313,6 +335,16 @@ pub(crate) fn create_swap_chain(
     if rc != XEFG_SUCCESS || handle.is_null() {
         tracing::warn!(rc, "Intel XeFG: xefgSwapChainD3D12CreateContext failed; falling back to plain swap chain");
         return None;
+    }
+    if let (Some(xell_create), Some(set_lr)) = (api.xell_create_context, api.set_latency_reduction) {
+        let mut xell_ctx: *mut c_void = std::ptr::null_mut();
+        let xrc = unsafe { xell_create(device.as_raw(), &mut xell_ctx) };
+        if xrc == 0 && !xell_ctx.is_null() {
+            let lrc = unsafe { set_lr(handle, xell_ctx) };
+            tracing::info!(xell_rc = xrc, lr_rc = lrc, "Intel XeFG: attached XeLL latency reduction context");
+        } else {
+            tracing::warn!(xell_rc = xrc, "Intel XeFG: xellD3D12CreateContext failed");
+        }
     }
     let mut props = Properties::default();
     let _ = unsafe { (api.get_properties)(handle, &mut props) };
