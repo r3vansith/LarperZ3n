@@ -334,17 +334,23 @@ pub(crate) fn left_out(why: Out) {
 /// release was not seen: counted, must be 0), which are returned for the
 /// caller to let their entries go. The check takes its first hash.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
-    let stale: Vec<Arc<Object>> = {
+    thread_local! {
+        static MEETING_SCRATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let stale: Vec<Arc<Object>> = MEETING_SCRATCH.with(|cell| {
+        let mut over = cell.borrow_mut();
+        over.clear();
         let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+        over.extend(
+            meeting(&map, object.start, object.start + object.len)
+                .filter(|o| !Arc::ptr_eq(o, object))
+                .map(|o| o.start),
+        );
+        let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| map.remove(&s)).collect();
         map.insert(object.start, object.clone());
         ANY.store(true, Relaxed);
         stale
-    };
+    });
     add(CREATED + object.heap as usize, 1);
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
     add(if object.by_api { BY_API } else { AT_RETURN }, 1);
@@ -364,9 +370,16 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     if !ANY.load(Relaxed) || len == 0 {
         return Vec::new();
     }
-    let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+    thread_local! {
+        static MEETING_SCRATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let stale: Vec<Arc<Object>> = MEETING_SCRATCH.with(|cell| {
+        let mut over = cell.borrow_mut();
+        over.clear();
+        let mut map = objects_mut();
+        over.extend(meeting(&map, start, start + len).map(|o| o.start));
+        over.drain(..).filter_map(|s| map.remove(&s)).collect()
+    });
     add(STALE, stale.len() as u64);
     stale
 }
