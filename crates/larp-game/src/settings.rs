@@ -48,7 +48,7 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeFG.
+    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
@@ -84,7 +84,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS / Intel XeFG / AMD FSR (auto)"),
+            Target::FrameGenerator => Some("DLSS / AMD FSR (auto)"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -403,9 +403,19 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "Motor de generación de fotogramas en F10: xefg (Intel XeFG nativo GPU-paced, hasta 6x), fsr (AMD FSR 4.0.2, 2x), mvfg (hasta 6x), dlss (NVIDIA NGX) o ditto. En Por defecto elige automático (XeFG si está disponible, si no DLSS, si no FSR).",
+        about: "Motor de generación de fotogramas en F10 (carga directa por DLL sin tocar plugins externos): DLSS/NVNGX, AMD FSR 4, MVFG Nativo, FakeMichau XeFG, Intel XeMFG XMX, HelixSR-FG, Apex Neural FG, Nukem FSR3 o AMD NR FSR3.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xefg", 5.0)],
+        choices: &[
+            c("DLSS / NVNGX (6x)", 1.0),
+            c("AMD FSR 4 (2x)", 2.0),
+            c("MVFG Nativo (6x)", 3.0),
+            c("FakeMichau XeFG (6x)", 5.0),
+            c("Intel XeMFG XMX (6x)", 6.0),
+            c("HelixSR-FG (6x)", 7.0),
+            c("Apex Neural FG (6x)", 8.0),
+            c("Nukem FSR3 (2x)", 9.0),
+            c("AMD NR FSR3 (2x)", 10.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },

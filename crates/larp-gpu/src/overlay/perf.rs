@@ -142,10 +142,6 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
     }
-    if crate::xefg::wants_present() {
-        let n = crate::xefg::shown_per_frame();
-        return if n > 1 { (n, "XeFG", false, true) } else { (0, "", false, true) };
-    }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,

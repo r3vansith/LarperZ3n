@@ -57,7 +57,6 @@ pub(crate) fn wanted() -> bool {
     }
     !OFF.load(Ordering::Relaxed)
         && (crate::dlssfg::generated_each() != 0
-            || crate::xefg::wants_inputs()
             || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 

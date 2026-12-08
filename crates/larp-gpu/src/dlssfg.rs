@@ -82,6 +82,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -93,9 +94,13 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
-use windows::core::Interface;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForSingleObject,
+};
+use windows::core::{Interface, PCSTR, PCWSTR};
 
-use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
+use crate::dlss::{CreateFeature, EvaluateFeature, Map, Params, ReleaseFeature, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
@@ -127,10 +132,12 @@ const FAILURES_TO_GIVE_UP: u32 = 8;
 /// them (`frame-interpolation.md`).
 const FSR_MOST: u32 = 1;
 
+const GENERATOR_COUNT: usize = 10;
+
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
-    /// NVIDIA's, through NGX.
+    /// NVIDIA's, through NGX core (`_nvngx.dll`).
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
@@ -138,10 +145,33 @@ pub enum Generator {
     Mvfg,
     /// DittoSR's, through its runtime, on the same path as AMD's.
     Ditto,
+    /// FakeMichau DLSSG-to-XeFG loaded directly via NVNGX D3D12 ABI.
+    DlssgXefg,
+    /// Intel XeMFG XMX DLSSG-to-XeFG loaded directly via NVNGX D3D12 ABI.
+    Xemfg,
+    /// HelixSR-FG loaded directly via NVNGX D3D12 ABI.
+    HelixFg,
+    /// Apex Neural Rendering FG loaded directly via NVNGX D3D12 ABI.
+    ApexFg,
+    /// Nukem dlssg-to-fsr3 loaded directly via NVNGX D3D12 ABI.
+    Nukem,
+    /// AMD NR dlssg-to-fsr3 loaded directly via NVNGX D3D12 ABI.
+    AmdNr,
 }
 
 impl Generator {
-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+    const ALL: [Generator; GENERATOR_COUNT] = [
+        Generator::Dlss,
+        Generator::Fsr,
+        Generator::Mvfg,
+        Generator::Ditto,
+        Generator::DlssgXefg,
+        Generator::Xemfg,
+        Generator::HelixFg,
+        Generator::ApexFg,
+        Generator::Nukem,
+        Generator::AmdNr,
+    ];
 
     fn index(self) -> usize {
         self as usize
@@ -153,7 +183,49 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
+            Generator::DlssgXefg => "DLSSG-XeFG",
+            Generator::Xemfg => "XeMFG",
+            Generator::HelixFg => "HelixSR-FG",
+            Generator::ApexFg => "Apex-FG",
+            Generator::Nukem => "Nukem-FSR3",
+            Generator::AmdNr => "AMDNR-FSR3",
         }
+    }
+
+    /// Relative DLL path beside `larperzen.exe` for custom standalone NVNGX FG providers.
+    fn custom_ngx_rel_path(self) -> Option<&'static str> {
+        match self {
+            Generator::DlssgXefg => Some(r"OptiScaler\custom\DLSSG-XeFG\dlssg\dlssg_to_xefg_intel_is_better.dll"),
+            Generator::Xemfg => Some(r"OptiScaler\custom\XeMFG XMX\dlssg\dlssg_to_xefg_intel_is_better.dll"),
+            Generator::HelixFg => Some(r"OptiScaler\custom\HelixSR-FG\dlssg\nvngx_dlssg.dll"),
+            Generator::ApexFg => Some(r"OptiScaler\custom\Apex Neural Rendering FG\dlssg\nvngx_dlssg.dll"),
+            Generator::Nukem => Some(r"OptiScaler\dlssg_to_fsr3_amd_is_better.dll"),
+            Generator::AmdNr => Some(r"OptiScaler\amdnr_dlssg_fsr3.dll"),
+            _ => None,
+        }
+    }
+
+    fn custom_ngx_slot(self) -> Option<usize> {
+        match self {
+            Generator::DlssgXefg => Some(0),
+            Generator::Xemfg => Some(1),
+            Generator::HelixFg => Some(2),
+            Generator::ApexFg => Some(3),
+            Generator::Nukem => Some(4),
+            Generator::AmdNr => Some(5),
+            _ => None,
+        }
+    }
+
+    fn custom_ngx_max(self) -> u32 {
+        match self {
+            Generator::Nukem | Generator::AmdNr => 1,
+            _ => MOST_GENERATED,
+        }
+    }
+
+    fn is_ngx(self) -> bool {
+        self == Generator::Dlss || self.custom_ngx_rel_path().is_some()
     }
 
     /// The FidelityFX runtime of a generator on the FSR path.
@@ -175,14 +247,14 @@ static TARGET_FPS: AtomicU32 = AtomicU32::new(0);
 static LAST_BASE_FPS_X10: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 5 XeFG, 0 the default.
+/// 4 DittoSR, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+static OFFERED: [OnceLock<Result<u32, String>>; GENERATOR_COUNT] = [const { OnceLock::new() }; GENERATOR_COUNT];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -190,7 +262,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static GAVE_UP: [OnceLock<String>; GENERATOR_COUNT] = [const { OnceLock::new() }; GENERATOR_COUNT];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -225,6 +297,12 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
+        5 => Generator::DlssgXefg,
+        6 => Generator::Xemfg,
+        7 => Generator::HelixFg,
+        8 => Generator::ApexFg,
+        9 => Generator::Nukem,
+        10 => Generator::AmdNr,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -302,36 +380,13 @@ fn adaptive_step(
     current
 }
 
-pub(crate) fn target_fps() -> u32 {
-    TARGET_FPS.load(Relaxed)
-}
-
-pub(crate) fn asked_generator_raw() -> u32 {
-    ASKED_GENERATOR.load(Relaxed)
-}
-
-pub(crate) fn dlss_available() -> bool {
-    can(Generator::Dlss)
-}
-
-pub(crate) fn adaptive_step_pub(
-    current: u32,
-    most: u32,
-    target_fps: u32,
-    ema_ms: f32,
-    hold_up: &mut u32,
-    hold_down: &mut u32,
-) -> u32 {
-    adaptive_step(current, most, target_fps, ema_ms, hold_up, hold_down)
-}
-
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeFG; `None`: the
-/// default, DLSS where it can generate, else XeFG, else FSR), from any thread at any
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=5)) => n,
+            Some(n @ (1..=10)) => n,
             _ => 0,
         },
         Relaxed,
@@ -346,9 +401,6 @@ pub fn status() -> String {
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
-        return said;
-    }
-    if let Some(said) = crate::xefg::status() {
         return said;
     }
     let (generator, most) = match offered() {
@@ -391,6 +443,7 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+            custom => format!("{} genera {count} por fotograma ({}x).", custom.name(), count + 1),
         }
     };
     if target_fps == 0 && asked > most {
@@ -490,6 +543,7 @@ pub fn prepare() -> Vec<String> {
             Generator::Fsr => available_fsr(),
             Generator::Mvfg => available_mvfg(),
             Generator::Ditto => available_ditto(),
+            custom => available_custom_ngx(custom),
         });
         let found = offered_by(generator);
         let name = generator.name();
@@ -498,8 +552,8 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
+                    _ => String::new(),
                 }
             ),
             Err(why) => format!("frame generation by {name} not there: {why}"),
@@ -840,6 +894,85 @@ fn available_ditto() -> Result<u32, String> {
     Ok(FSR_MOST)
 }
 
+type CustomNgxInit = unsafe extern "C" fn(
+    app_id: u64,
+    data_path: *const u16,
+    device: *mut c_void,
+    info: *const c_void,
+    version: u32,
+) -> u32;
+
+#[derive(Clone, Copy)]
+struct CustomNgxApi {
+    create: CreateFeature,
+    evaluate: EvaluateFeature,
+    release: ReleaseFeature,
+}
+
+static CUSTOM_NGX: [OnceLock<Result<CustomNgxApi, String>>; 6] = [const { OnceLock::new() }; 6];
+
+fn custom_ngx_dll_path(generator: Generator) -> Option<std::path::PathBuf> {
+    let rel = generator.custom_ngx_rel_path()?;
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(rel))
+}
+
+fn available_custom_ngx(generator: Generator) -> Result<u32, String> {
+    if crate::dlss::ngx().is_none() {
+        return Err("NGX parameter core is not ready".to_owned());
+    }
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    let path = custom_ngx_dll_path(generator).ok_or_else(|| "cannot resolve exe folder".to_owned())?;
+    if !path.is_file() {
+        return Err(format!("DLL not found: {}", path.display()));
+    }
+    Ok(generator.custom_ngx_max())
+}
+
+fn load_custom_ngx(generator: Generator) -> Result<CustomNgxApi, String> {
+    let slot = generator.custom_ngx_slot().ok_or_else(|| "not a custom NGX generator".to_owned())?;
+    CUSTOM_NGX[slot]
+        .get_or_init(|| {
+            use std::os::windows::ffi::OsStrExt;
+            let path = custom_ngx_dll_path(generator).ok_or_else(|| "cannot resolve DLL path".to_owned())?;
+            if !path.is_file() {
+                return Err(format!("DLL not found: {}", path.display()));
+            }
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            // SAFETY: null-terminated UTF-16 path; LOAD_WITH_ALTERED_SEARCH_PATH lets sibling DLLs resolve from its folder.
+            let module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
+                .map_err(|e| format!("LoadLibraryExW({}) failed: {e}", path.display()))?;
+            let get_sym = |name: &std::ffi::CStr| -> Result<usize, String> {
+                // SAFETY: live HMODULE and null-terminated ASCII export name.
+                let f = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }
+                    .ok_or_else(|| format!("missing export {} in {}", name.to_string_lossy(), path.display()))?;
+                Ok(f as usize)
+            };
+            let create: CreateFeature = unsafe { std::mem::transmute(get_sym(c"NVSDK_NGX_D3D12_CreateFeature")?) };
+            let evaluate: EvaluateFeature = unsafe { std::mem::transmute(get_sym(c"NVSDK_NGX_D3D12_EvaluateFeature")?) };
+            let release: ReleaseFeature = unsafe { std::mem::transmute(get_sym(c"NVSDK_NGX_D3D12_ReleaseFeature")?) };
+            if let Ok(init_addr) = get_sym(c"NVSDK_NGX_D3D12_Init")
+                && let Some(host) = crate::host::host()
+            {
+                let init: CustomNgxInit = unsafe { std::mem::transmute(init_addr) };
+                let data_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let data_wide: Vec<u16> = data_dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                // SAFETY: standard NVSDK_NGX_D3D12_Init on host D3D12 device (API version 0x15).
+                let rc = unsafe { init(0x1337_CAFE, data_wide.as_ptr(), host.device.as_raw(), std::ptr::null(), 0x0000_0015) };
+                tracing::info!(
+                    generator = generator.name(),
+                    result = %result_text(rc),
+                    path = %path.display(),
+                    "custom NGX FG DLL initialized"
+                );
+            }
+            Ok(CustomNgxApi { create, evaluate, release })
+        })
+        .clone()
+}
+
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
 /// FSR's) knows of the frame.
 pub(crate) struct Dispatched {
@@ -899,11 +1032,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GENERATED: [AtomicU64; GENERATOR_COUNT] = [const { AtomicU64::new(0) }; GENERATOR_COUNT];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FAILED: [AtomicU64; GENERATOR_COUNT] = [const { AtomicU64::new(0) }; GENERATOR_COUNT];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -913,7 +1046,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FEATURES: [AtomicU64; GENERATOR_COUNT] = [const { AtomicU64::new(0) }; GENERATOR_COUNT];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -981,8 +1114,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline (`crate::slfg`) and Intel XeFG (`crate::xefg`) tag the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::wants_inputs() {
+    // Streamline (`crate::slfg`) tags the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1233,19 +1366,22 @@ enum Of {
 struct NgxFeature {
     handle: usize,
     params: usize,
+    evaluate: EvaluateFeature,
+    release: ReleaseFeature,
+    name: &'static str,
 }
 
 impl Drop for NgxFeature {
     fn drop(&mut self) {
         let Some(ngx) = crate::dlss::ngx() else { return };
         let _held = crate::dlss::lock();
-        // SAFETY: a handle and a map from the core; every list of ours that
+        // SAFETY: a handle and a map from the core or custom NGX DLL; every list of ours that
         // evaluated the feature has run ([`Presenting::retire`], or waited
         // for when frame generation goes off: [`switch`]).
         unsafe {
-            let result = (ngx.release)(self.handle as *mut c_void);
+            let result = (self.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = %result_text(result), "DLSS frame generation: the feature could not be released");
+                tracing::warn!(result = %result_text(result), "{} frame generation: the feature could not be released", self.name);
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -1313,6 +1449,8 @@ struct Presenting {
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
+    /// The real instant of our last `SwapChain::Present()` (for continuous even spacing).
+    last_shown: Option<Instant>,
     interval: Duration,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -1366,6 +1504,7 @@ impl Presenting {
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
+            last_shown: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
@@ -1501,6 +1640,7 @@ impl Presenting {
         }
         if ran {
             self.present();
+            self.last_shown = Some(Instant::now());
         }
     }
 
@@ -1594,7 +1734,13 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     };
     memory("right before the frame generation feature is made");
     let of = match made.generator {
-        Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
+        g @ (Generator::Dlss
+        | Generator::DlssgXefg
+        | Generator::Xemfg
+        | Generator::HelixFg
+        | Generator::ApexFg
+        | Generator::Nukem
+        | Generator::AmdNr) => make_ngx(g, list, picture, render).map(Of::Ngx),
         generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
             generator.library(),
             [picture.0, picture.1],
@@ -1663,14 +1809,25 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
 
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
 /// `render`.
-fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
+fn make_ngx(generator: Generator, list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
     let ngx = crate::dlss::ngx()?;
+    let (create_fn, evaluate_fn, release_fn) = if generator == Generator::Dlss {
+        (ngx.create, ngx.evaluate, ngx.release)
+    } else {
+        match load_custom_ngx(generator) {
+            Ok(api) => (api.create, api.evaluate, api.release),
+            Err(why) => {
+                tracing::error!(generator = generator.name(), error = %why, "custom NGX FG DLL could not be loaded");
+                return None;
+            }
+        }
+    };
     let _held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        tracing::error!(result = %result_text(result), "DLSS frame generation: no parameter map");
+        tracing::error!(result = %result_text(result), "{} frame generation: no parameter map", generator.name());
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -1685,7 +1842,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    let result = unsafe { (create_fn)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
     crate::mfg::try_unlock_loaded_providers();
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1694,11 +1851,18 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             result = %result_text(result),
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
             render = format_args!("{}x{}", render[0], render[1]),
-            "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
+            "{} frame generation: the feature could not be made; the title's frames are presented as they are",
+            generator.name()
         );
         return None;
     }
-    Some(NgxFeature { handle: handle as usize, params: params as usize })
+    Some(NgxFeature {
+        handle: handle as usize,
+        params: params as usize,
+        evaluate: evaluate_fn,
+        release: release_fn,
+        name: generator.name(),
+    })
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -1792,7 +1956,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
-    unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+    unsafe { (e.feature.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
 }
 
 /// Why a generation failed where NGX's evaluation returned the failure
@@ -2099,10 +2263,14 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
+        // Spike-resistant EMA: clamp single-frame hitches to [0.65x, 1.35x] of
+        // the current interval so one slow frame in dense city does not blow up
+        // the pacing cadence of the following frames.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        let bounded = step.clamp(p.interval.mul_f32(0.65), p.interval.mul_f32(1.35));
+        p.interval = Duration::from_secs_f64(
+            p.interval.as_secs_f64() * 0.75 + bounded.as_secs_f64() * 0.25,
+        );
         let ms = step.as_secs_f32() * 1000.0;
         p.ema_ms = p.ema_ms * 0.90 + ms * 0.10;
         LAST_BASE_FPS_X10.store((10_000.0 / p.ema_ms.max(1.0)).round() as u32, Relaxed);
@@ -2174,10 +2342,10 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
+            _ => 0,
         },
     };
     if p.refused == Some(wanted) {
@@ -2384,7 +2552,7 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+            static SAID: [AtomicBool; GENERATOR_COUNT] = [const { AtomicBool::new(false) }; GENERATOR_COUNT];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2417,16 +2585,28 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    // Queue the entire batch (Generated(0..each) + Kept) on the continuous
+    // pacing clock anchored to `last_shown` so `catch_up()` + `Generated(0)`
+    // never burst two SwapChain presents back-to-back.
+    let gen_fence = p.sent;
+    let base_step = p.interval / (each + 1);
+    let first_at = match p.last_shown {
+        Some(prev) => (prev + base_step).max(now),
+        None => now,
+    };
+    // Soft Frame Brake: if `first_at` was pushed ahead of `now`, gently compress
+    // spacing (0.85x) so `Kept` still finishes cleanly before the next title frame.
+    let step = if first_at > now {
+        base_step.mul_f32(0.85)
+    } else {
+        base_step
+    };
+    // Anchor shifts only by GPU generation completion time (`gen_fence`).
+    p.anchor = pace_from_made().then_some((gen_fence, now));
+    for k in 0..each {
+        p.waiting.push_back((first_at + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((first_at + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2471,18 +2651,24 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 }
 
 /// The thread that shows the pictures that wait, each at its time.
+///
+/// Uses a hybrid pacer (OS wait down to 2 ms + lock-free spin-wait for the
+/// final sub-millisecond window) and a DX12 fence event for the GPU anchor,
+/// eliminating Windows scheduler jitter and sawtooth frametimes.
 fn pacer() {
     crate::host::frame_thread();
+    // Keep the pacer thread above render workers so dense-city CPU load does not jitter Present().
+    // SAFETY: current thread handle with standard Windows priority constant.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
     let Some(host) = crate::host::host() else { return };
+    // Auto-reset Win32 event for zero-polling DX12 fence anchor waits.
+    // SAFETY: plain Win32 event creation; handle lives for the process lifetime.
+    let fence_event: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
+    const SPIN_MARGIN: Duration = Duration::from_millis(2);
     let mut presenting = held(&PRESENTING);
     loop {
-        // The first generated picture not yet made: once the card has made
-        // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`), so the title's own picture
-        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
-        // strictly ahead of its next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2497,6 +2683,20 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let Some(ev) = fence_event {
+                let fence = p.fence.clone();
+                let rem_ms = most.saturating_sub(took).as_millis().clamp(1, 200) as u32;
+                drop(presenting);
+                // SAFETY: `fence` is cloned and alive; `ev` is a valid Win32 event handle.
+                unsafe {
+                    if fence.SetEventOnCompletion(value, ev).is_ok() {
+                        let _ = WaitForSingleObject(ev, rem_ms);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2511,7 +2711,19 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    if rem > SPIN_MARGIN {
+                        WAITING
+                            .wait_timeout(presenting, rem - SPIN_MARGIN)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    } else {
+                        drop(presenting);
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        held(&PRESENTING)
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -2538,7 +2750,12 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
+    let [dlss, fsr, mvfg, ditto] = [
+        Generator::Dlss.index(),
+        Generator::Fsr.index(),
+        Generator::Mvfg.index(),
+        Generator::Ditto.index(),
+    ];
     for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
