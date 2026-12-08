@@ -401,6 +401,18 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // An AMD host translated for 32 lanes: the programs listed run as native waves of 64
+    // ([`lower::native_wave64_programs`]); as the others if that form does not translate.
+    if host_uses_wave32() {
+        let listed = Container::parse(container)
+            .map(|c| lower::native_wave64_programs().contains(&by_hash::hash(&c)))
+            .unwrap_or(false);
+        if listed {
+            if let Ok(shader) = lower::with_forced_wave64(|| translate_for_host(container)) {
+                return Ok(shader);
+            }
+        }
+    }
     let first = translate_for_host(container);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
     // that does not translate for 64 lanes is translated once more with the forms for 32

@@ -662,6 +662,44 @@ impl Hosted {
     }
 }
 
+/// Makes `hosted`'s texture on a thread of the layer's, soon, so that the
+/// drain that first needs it (inside the title's ExecuteCommandLists, on
+/// its submit thread) finds it made. A mip handle's texture is needed by
+/// no texture thread read, and was made there: in a capture of a drive
+/// through the city, 1.5 ms a slow frame of the submit thread against 0.4
+/// in an even one. Whoever asks first makes it ([`Hosted::texture`]); a
+/// drain that comes while this thread makes it waits for that one.
+/// `LARP_MAKE_AHEAD=0` leaves it to the drain.
+pub(crate) fn make_ahead(hosted: &Arc<Hosted>) {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        if std::env::var("LARP_MAKE_AHEAD").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        let (send, receive) = std::sync::mpsc::channel::<Arc<Hosted>>();
+        let work = move || {
+            crate::host::frame_thread();
+            for hosted in receive {
+                let _zone = larp_tracy::zone!("texture events: a mip handle's texture made ahead");
+                // Only if no one else holds it any more is there nothing to make.
+                if Arc::strong_count(&hosted) > 1 {
+                    hosted.texture(Maker::Thread);
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-texture-make".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("texture events: no thread to make mip handles' textures ahead, the drains make them: {e}");
+                None
+            }
+        }
+    });
+    if let Some(send) = thread {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(hosted.clone());
+    }
+}
+
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)

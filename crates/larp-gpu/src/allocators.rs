@@ -30,7 +30,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+/// The list type of each kind (the copy queue's: [`crate::queues::copy_type`]).
+fn list_type(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
+    if kind == COPY { crate::queues::copy_type() } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -213,7 +216,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(list_type(kind)) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
@@ -236,14 +239,14 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, list_type(kind), allocator, None) })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
     // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, list_type(kind), D3D12_COMMAND_LIST_FLAG_NONE) }
 }
 
 const USED: usize = 0;

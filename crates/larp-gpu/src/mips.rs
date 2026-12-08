@@ -577,6 +577,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    if let (Some(hosted), false) = (&hosted, found) {
+        crate::texevents::make_ahead(hosted);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -1743,13 +1746,18 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB,
+/// as is `LARP_KEPT_MAX_MB=<n>` (the name the ported cap uses; it is read
+/// first). Neither is set: the target-based ceiling of [`kept_limit`],
+/// which is at most 512 MB — tighter than the ported 1024 MB default, and
+/// so the better ceiling against paging a title's textures out of VRAM.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        let value = std::env::var("LARP_KEPT_MAX_MB").ok().or_else(|| std::env::var("LARP_KEPT_MIPS_MB").ok());
+        let cap = parse_kept_cap(value.as_deref());
         if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MAX_MB / LARP_KEPT_MIPS_MB)");
         }
         cap
     })
@@ -1918,6 +1926,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if let Some(hosted) = &hosted {
+        crate::texevents::make_ahead(hosted);
+    }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]

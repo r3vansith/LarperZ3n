@@ -2124,8 +2124,18 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] said.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2396,12 +2406,76 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
+    if FORCED_WAVE64.get() {
+        return false;
+    }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
 thread_local! {
     /// See [`with_forced_wave32`].
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_forced_wave64`].
+    static FORCED_WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Parses a comma-separated list of 16-hex-digit program hashes (or `default`/`on`/`off`),
+/// with `host` the host's default list and `forced` the list `on` gives.
+fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => forced.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16 {
+                    if let Ok(h) = u64::from_str_radix(digits, 16) {
+                        programs.push(h);
+                        understood = true;
+                    }
+                }
+            }
+            if understood { programs } else { host }
+        }
+    }
+}
+
+/// Console wave64 programs translated with the forms for 64-lane waves (`WaveSize(64)`) on an
+/// AMD host whose translation is otherwise for 32 lanes (`LARP_HOST_MAX_WAVE=32`): AMD RDNA
+/// runs waves of 64 natively, and these programs' 32-lane forms are much slower there.
+///
+/// 0a5ecfee6b79e13b is CS_GenerateShadowMasks_HairOnly: in its 32-lane form (`Rule::WaveWide`,
+/// the two host waves exchanging through group memory with a barrier in the loop) it took
+/// ~30 ms of a frame on an RX 9070 XT in hair close-ups and cutscenes, against ~2 ms as a
+/// native wave of 64.
+///
+/// `LARP_NATIVE_WAVE64`: unset, empty or `default` the AMD default list (none on other hosts);
+/// `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated by commas, which
+/// replace the list (`default` among them adds the default list).
+pub fn native_wave64_programs() -> Vec<u64> {
+    const AMD: &[u64] = &[0x0a5e_cfee_6b79_e13b];
+    let host = if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) { AMD.to_vec() } else { Vec::new() };
+    let value = std::env::var("LARP_NATIVE_WAVE64").unwrap_or_default();
+    parse_heap_nonuniform(&value, host, AMD)
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 64-lane waves, on an
+/// AMD host translated for 32 lanes: for [`native_wave64_programs`]. What it makes declares
+/// `WaveSize(64)`, which AMD RDNA takes.
+pub(super) fn with_forced_wave64<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE64.replace(true);
+    let r = f();
+    FORCED_WAVE64.set(was);
+    r
 }
 
 /// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
@@ -9412,10 +9486,16 @@ impl<'a> Lower<'a> {
         // never enter it, as [`super::widen`] says)
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
+        // Not on an AMD host: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what the
+        // widening makes of such a program (an access violation while the pipeline is made,
+        // RX 9070 XT, compute program c1eee35dbc50a9ef; larp-amd #348), where the same program
+        // with the handle non-uniform compiles. The handle is each lane's own there, as on
+        // the other hosts' paths that do not widen.
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);

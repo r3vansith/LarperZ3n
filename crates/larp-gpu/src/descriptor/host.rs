@@ -1246,7 +1246,7 @@ impl HostHeap {
             if !shows(index) {
                 continue;
             }
-            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_locks[self.stripes.at(index as u32)].0.lock().unwrap_or_else(|e| e.into_inner());
             if !shows(index) {
                 continue;
             }

@@ -64,7 +64,7 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -80,6 +80,28 @@ pub(crate) const COMPUTE: usize = 1;
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+/// The copy queue's kind. AMD's copy engine (SDMA), which a
+/// `D3D12_COMMAND_LIST_TYPE_COPY` queue runs on under Windows, pays a large
+/// cost per command: a frame of thousands of small copies of the fed heap
+/// and the pieces (the title's memory sent each frame) keeps it busy past
+/// the frame, and the graphics submissions that wait for those copies wait
+/// with it (`slow frame` lines with the copy queue's thousands of copies
+/// and host submissions made to wait for it). Linux's RADV leaves its copy
+/// engine unused by default, and the same copies run on the graphics
+/// engine there. So the copy queue is a direct queue unless
+/// `LARP_COPY_QUEUE=copy`: the same commands, on the engine that runs them
+/// fast.
+pub(crate) fn copy_type() -> D3D12_COMMAND_LIST_TYPE {
+    static TYPE: std::sync::OnceLock<D3D12_COMMAND_LIST_TYPE> = std::sync::OnceLock::new();
+    *TYPE.get_or_init(|| {
+        let engine = std::env::var("LARP_COPY_QUEUE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("copy"));
+        let t = if engine { D3D12_COMMAND_LIST_TYPE_COPY } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+        tracing::info!(copy_engine = engine, "host queues: the copy queue's lists run on the {} engine (LARP_COPY_QUEUE=copy for the copy engine)", if engine { "copy" } else { "graphics" });
+        t
+    })
+}
+
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
