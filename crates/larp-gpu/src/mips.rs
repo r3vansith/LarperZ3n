@@ -1585,6 +1585,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The title frame it was last kept in (`TrimPolicy::min_age`).
+    kept_at: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1605,6 +1607,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Whether smooth trimming is currently active (hysteresis state).
+    trimming: bool,
 }
 
 impl Store {
@@ -1654,7 +1658,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_at: 0, hashes });
         true
     }
 
@@ -1672,7 +1676,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_at) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1706,16 +1710,33 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let policy = trim_policy();
+        let (asked, urgent) = trim_goal(policy, &mut self.trimming, f.used, f.target(), f.reserve());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let (mut count, mut dropped) = (0u32, 0u64);
         while free < asked {
+            if !urgent {
+                if count >= policy.frame_count || dropped >= policy.frame_bytes {
+                    break;
+                }
+                if self.oldest_kept_at().is_some_and(|at| frame.saturating_sub(at) < policy.min_age) {
+                    break;
+                }
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+            count += 1;
+            dropped += bytes;
         }
+    }
+
+    fn oldest_kept_at(&self) -> Option<u64> {
+        let (_, name) = self.kept.first_key_value()?;
+        self.by_name.get(name).map(|s| s.kept_at)
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1739,6 +1760,71 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Smooth gradual texture trimming policy (ported from victory-bogdy V1.5).
+/// Starts trimming above `target` and stops at `target - hysteresis`, capping
+/// non-urgent evictions per frame (`frame_count`, `frame_bytes`, `min_age`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrimPolicy {
+    smooth: bool,
+    hysteresis: u64,
+    frame_count: u32,
+    frame_bytes: u64,
+    min_age: u64,
+}
+
+impl TrimPolicy {
+    const DEFAULT: TrimPolicy = TrimPolicy {
+        smooth: true,
+        hysteresis: 256 << 20,
+        frame_count: 32,
+        frame_bytes: 64 << 20,
+        min_age: 120,
+    };
+}
+
+fn trim_policy() -> &'static TrimPolicy {
+    static POLICY: std::sync::OnceLock<TrimPolicy> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        let d = TrimPolicy::DEFAULT;
+        let num = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let p = TrimPolicy {
+            smooth: std::env::var("LARP_TRIM_SMOOTH")
+                .ok()
+                .is_none_or(|v| !matches!(v.trim(), "0" | "off")),
+            hysteresis: num("LARP_TRIM_HYST_MB").map_or(d.hysteresis, |mb| mb.min(4096) << 20),
+            frame_count: num("LARP_TRIM_FRAME_COUNT").map_or(d.frame_count, |n| n.clamp(1, 100_000) as u32),
+            frame_bytes: num("LARP_TRIM_FRAME_MB").map_or(d.frame_bytes, |mb| mb.clamp(1, 65_536) << 20),
+            min_age: num("LARP_TRIM_MIN_AGE").map_or(d.min_age, |n| n.min(100_000)),
+        };
+        if p.smooth {
+            tracing::info!(
+                hysteresis_mb = p.hysteresis >> 20,
+                frame_count = p.frame_count,
+                frame_mb = p.frame_bytes >> 20,
+                min_age_frames = p.min_age,
+                "kept mip levels: smooth gradual trim active (LARP_TRIM_SMOOTH=0 for legacy)"
+            );
+        }
+        p
+    })
+}
+
+fn trim_goal(p: &TrimPolicy, trimming: &mut bool, used: u64, target: u64, reserve: u64) -> (u64, bool) {
+    if !p.smooth {
+        return (used.saturating_add(reserve).saturating_sub(target), true);
+    }
+    let stop = target.saturating_sub(p.hysteresis);
+    if used > target {
+        *trimming = true;
+    } else if used <= stop {
+        *trimming = false;
+    }
+    if !*trimming {
+        return (0, false);
+    }
+    (used.saturating_sub(stop), used > target.saturating_add(reserve / 2))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
