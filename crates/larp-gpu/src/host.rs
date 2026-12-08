@@ -11983,14 +11983,20 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let list_id = self.id.load(Ordering::Relaxed);
+        let raw = object.as_raw() as usize;
+        if kept_lately_has(list_id, raw) {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        kept_lately_put(list_id, raw);
     }
 
     #[cfg(test)]
@@ -12002,7 +12008,13 @@ impl HostList {
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
     pub(crate) fn first(&self, id: usize) -> bool {
-        self.deferred().kept_ids.insert(id)
+        let list_id = self.id.load(Ordering::Relaxed);
+        if kept_lately_has(list_id, id) {
+            return false;
+        }
+        let inserted = self.deferred().kept_ids.insert(id);
+        kept_lately_put(list_id, id);
+        inserted
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without
@@ -12030,7 +12042,13 @@ impl HostList {
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
+        let list_id = self.id.load(Ordering::Relaxed);
+        if tex_used_lately_has(list_id, key) {
+            return false;
+        }
+        let inserted = self.deferred().textures.insert(key);
+        tex_used_lately_put(list_id, key);
+        inserted
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -13092,6 +13110,66 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         9..=14 => DXGI_FORMAT_R16G16B16A16_FLOAT,
         _ => return None,
     })
+}
+
+/// Small per-thread L1 ring cache of `(HostList::id, key)` pairs recently
+/// inserted into `deferred.kept_ids` / `deferred.textures`.
+/// Because `HostList::id` increments monotonically on every reset, entries
+/// invalidate automatically with zero clearing and zero mutex traffic on hits.
+struct LatelyRing {
+    entries: [(u64, usize); 32],
+    next: usize,
+}
+
+impl LatelyRing {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); 32],
+            next: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn has(&self, list_id: u64, key: usize) -> bool {
+        if list_id == 0 {
+            return false;
+        }
+        self.entries.iter().any(|&(id, k)| id == list_id && k == key)
+    }
+
+    #[inline(always)]
+    fn put(&mut self, list_id: u64, key: usize) {
+        if list_id == 0 {
+            return;
+        }
+        self.entries[self.next] = (list_id, key);
+        self.next = (self.next + 1) & 31;
+    }
+}
+
+thread_local! {
+    static KEPT_LATELY: std::cell::RefCell<LatelyRing> = const { std::cell::RefCell::new(LatelyRing::new()) };
+    static TEX_USED_LATELY: std::cell::RefCell<LatelyRing> = const { std::cell::RefCell::new(LatelyRing::new()) };
+}
+
+#[inline(always)]
+fn kept_lately_has(list_id: u64, key: usize) -> bool {
+    KEPT_LATELY.with(|r| r.borrow().has(list_id, key))
+}
+
+#[inline(always)]
+fn kept_lately_put(list_id: u64, key: usize) {
+    KEPT_LATELY.with(|r| r.borrow_mut().put(list_id, key));
+}
+
+#[inline(always)]
+fn tex_used_lately_has(list_id: u64, key: usize) -> bool {
+    TEX_USED_LATELY.with(|r| r.borrow().has(list_id, key))
+}
+
+#[inline(always)]
+fn tex_used_lately_put(list_id: u64, key: usize) {
+    TEX_USED_LATELY.with(|r| r.borrow_mut().put(list_id, key));
 }
 
 const BUFFERS: u32 = 4;
