@@ -1397,6 +1397,7 @@ enum Shown {
 
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
+#[cfg(test)]
 fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
     let mut skipped = 0;
     while let Some(&(at, shown)) = waiting.front() {
@@ -1404,6 +1405,20 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
         waiting.pop_front();
         if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
             return Some((shown, skipped));
+        }
+        skipped += 1;
+    }
+    None
+}
+
+/// Slot-tagged variant of [`take_due`] for double-buffered `Pictures[2]`.
+fn take_due_slot(waiting: &mut VecDeque<(Instant, usize, Shown)>, now: Instant) -> Option<(usize, Shown, u64)> {
+    let mut skipped = 0;
+    while let Some(&(at, slot, shown)) = waiting.front() {
+        if at > now { break; }
+        waiting.pop_front();
+        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _, _)| next > now) {
+            return Some((slot, shown, skipped));
         }
         skipped += 1;
     }
@@ -1439,14 +1454,19 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    pictures: Option<Arc<Pictures>>,
+    /// Double-buffered (ping-pong) picture pools so the title thread can
+    /// evaluate frame N+1 into the alternate slot while `pacer()` finishes
+    /// presenting frame N from the current slot without `catch_up()` bursts.
+    pictures: [Option<Arc<Pictures>>; 2],
+    /// Next slot index (0 or 1) to write into on the next `present()`.
+    write_slot: usize,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    /// The pictures still to show (deadline, slot 0|1, which picture).
+    waiting: VecDeque<(Instant, usize, Shown)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     /// The real instant of our last `SwapChain::Present()` (for continuous even spacing).
@@ -1498,7 +1518,8 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
-            pictures: None,
+            pictures: [None, None],
+            write_slot: 0,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1517,62 +1538,76 @@ impl Presenting {
         })
     }
 
+    /// Pops a completed `OwnList` (or creates a new one) so callers can record
+    /// heavy FG evaluation (e.g. `NVSDK_NGX_D3D12_EvaluateFeature`) WITHOUT
+    /// holding the `PRESENTING` mutex and blocking `pacer()`.
+    fn take_list(&mut self, host: &Host) -> Option<OwnList> {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        self.retiring.retain(|(value, _)| *value > finished);
+        if let Some(i) = self.lists.iter().position(|l| l.sent <= finished) {
+            return Some(self.lists.swap_remove(i));
+        }
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            (|| -> windows::core::Result<OwnList> {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                Ok(OwnList { allocator, list, sent: 0 })
+            })()
+        };
+        match made {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: no host list");
+                None
+            }
+        }
+    }
+
+    /// Submits a previously recorded & closed `OwnList` on `GRAPHICS`, signals
+    /// `self.fence`, and returns the list to `self.lists`.
+    fn submit_list(&mut self, host: &Host, mut own: OwnList) -> bool {
+        let ran = host.run_own(&own.list, &self.fence, self.sent + 1);
+        match ran {
+            Ok(()) => {
+                self.sent += 1;
+                own.sent = self.sent;
+                self.lists.push(own);
+                true
+            }
+            Err(e) => {
+                self.lists.push(own);
+                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                false
+            }
+        }
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
-            Some(i) => i,
-            None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
-                    })()
-                };
-                match made {
-                    Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
-                    }
-                }
-            }
-        };
-        let own = &mut self.lists[index];
+        let Some(own) = self.take_list(host) else { return false };
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
+        let closed = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                own.list.Close()
             })()
         };
-        match ran {
-            Ok(()) => {
-                self.sent += 1;
-                own.sent = self.sent;
-                true
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
-            }
+        if let Err(e) = closed {
+            self.lists.push(own);
+            tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+            return false;
         }
+        self.submit_list(host, own)
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1580,10 +1615,10 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
-    /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// Shows one of our pictures from `slot`: put into the swap chain's buffer
+    /// on a list of ours, with the planes over it, then presented.
+    fn show(&mut self, host: &Host, slot: usize, shown: Shown) {
+        let Some(pictures) = self.pictures[slot].clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1651,19 +1686,45 @@ impl Presenting {
         PRESENTED.fetch_add(1, Relaxed);
     }
 
-    /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
+    /// Drains everything still waiting (used on generator switch, resize, or
+    /// fallback): generated pictures are dropped and each `Kept` is shown now.
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        for (_, slot, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, slot, Shown::Kept);
+                }
+            }
+        }
+    }
+
+    /// Ensures `target_slot` is no longer referenced in `self.waiting` before
+    /// `present()` overwrites it. In steady-state ping-pong (1 frame in flight),
+    /// `waiting` only holds entries from `1 - target_slot`, so this is a no-op
+    /// and `pacer()` is never interrupted!
+    fn catch_up_slot(&mut self, host: &Host, target_slot: usize) {
+        if !self.waiting.iter().any(|&(_, s, _)| s == target_slot) {
+            return;
+        }
+        self.anchor = None;
+        // Drain from the front until the last entry of `target_slot` is gone
+        // so chronological frame order is strictly preserved.
+        while self.waiting.iter().any(|&(_, s, _)| s == target_slot) {
+            if let Some((_, slot, shown)) = self.waiting.pop_front() {
+                match shown {
+                    Shown::Generated(_) => {
+                        DROPPED.fetch_add(1, Relaxed);
+                    }
+                    Shown::Kept => {
+                        LATE.fetch_add(1, Relaxed);
+                        self.show(host, slot, Shown::Kept);
+                    }
                 }
             }
         }
@@ -1679,13 +1740,13 @@ impl Presenting {
         }
     }
 
-    /// Our pictures for a frame of this size and format, with `count`
+    /// Our pictures for `slot` of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(&mut self, slot: usize, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+            self.pictures[slot].as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
             return Some(p.clone());
         }
@@ -1714,7 +1775,7 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
+        if let Some(old) = self.pictures[slot].replace(made.clone()) {
             self.retire(Box::new(old));
         }
         Some(made)
@@ -2256,8 +2317,11 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    // Double-buffered ping-pong: only drain if THIS write slot is still queued
+    // (2+ full frames backed up). In steady state, `pacer()` finishes the other
+    // slot undisturbed without `catch_up()` bursts.
+    let slot = p.write_slot;
+    p.catch_up_slot(host, slot);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2296,6 +2360,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        p.catch_up(host);
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -2352,7 +2417,7 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     let alloc_count = if target_fps > 0 { max_each as usize } else { each as usize };
-    let Some(pictures) = p.pictures_for(size, format, alloc_count, over) else {
+    let Some(pictures) = p.pictures_for(slot, size, format, alloc_count, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2371,164 +2436,186 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, |list| {
-        if feature.is_none() {
-            made = Some(make_feature(list, wanted).map(Arc::new));
-            feature = made.clone().flatten();
-        }
-        // SAFETY: an open list of ours; the title's textures, read where
-        // the layouts they have hold a copy's read or bracketed to where
-        // one does (`crate::barriers::bracket`); our pictures and copies in
-        // their states of rest, which they are left in.
-        unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-            }
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
-                let active_generated = &pictures.generated[..each as usize];
-                let to_write: Vec<_> = active_generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+    // Pop a free command list and RELEASE `PRESENTING` before recording NGX/FG
+    // evaluation (~2–4 ms CPU) so `pacer()` never blocks on this mutex while
+    // presenting the previous slot's frames.
+    let own_list = p.take_list(host);
+    drop(presenting);
+    let recorded = own_list.and_then(|own| {
+        let list = &own.list;
+        // SAFETY: `own`'s last run has finished; we own it exclusively until
+        // returning it to `p.lists` below.
+        let closed = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                list.Reset(&own.allocator, None)?;
+                if feature.is_none() {
+                    made = Some(make_feature(list, wanted).map(Arc::new));
+                    feature = made.clone().flatten();
                 }
-                match &feature.of {
-                    Of::Ngx(ngx) => {
-                        let evaluation = Evaluation {
-                            feature: ngx,
-                            pictures: &pictures,
-                            inputs: &inputs,
-                            view: &view,
-                            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
-                            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-                            reset,
-                            count: each,
-                            hudless: hudless.as_ref(),
-                        };
-                        for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
-                            if !succeeded(result) {
-                                failure = Some(evaluation_failure(result));
-                                break;
+                let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                    read.extend(there);
+                    unread.extend(from);
+                }
+                crate::barriers::record_textures(list, &read);
+                list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(&pictures.kept, &shown.texture);
+                for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ours, &plane.0.texture);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                }
+                crate::barriers::record_textures(list, &unread);
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                if let Some(feature) = &feature {
+                    let active_generated = &pictures.generated[..each as usize];
+                    let to_write: Vec<_> = active_generated
+                        .iter()
+                        .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                        .collect();
+                    list.ResourceBarrier(&to_write);
+                    // The colour without the interface, read by the evaluation
+                    // (ours, a copy's destination at rest).
+                    if let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                    match &feature.of {
+                        Of::Ngx(ngx) => {
+                            let evaluation = Evaluation {
+                                feature: ngx,
+                                pictures: &pictures,
+                                inputs: &inputs,
+                                view: &view,
+                                clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+                                earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+                                reset,
+                                count: each,
+                                hudless: hudless.as_ref(),
+                            };
+                            for index in 1..=each {
+                                let result = evaluate(list, &evaluation, index);
+                                if !succeeded(result) {
+                                    failure = Some(evaluation_failure(result));
+                                    break;
+                                }
                             }
                         }
-                    }
-                    Of::Fsr(context) => {
-                        // DittoSR's generation ignores the picture without the
-                        // interface its configuration names, and moves all it is
-                        // given: it is given that picture, and the interface is
-                        // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                        Of::Fsr(context) => {
+                            // DittoSR's generation ignores the picture without the
+                            // interface its configuration names, and moves all it is
+                            // given: it is given that picture, and the interface is
+                            // put back over its frame, unmoved ([`crate::mvfg::interface`]).
+                            let bare = hudless.as_ref().filter(|h| {
+                                context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
+                                    let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                                }
+                            });
+                            let [right, up, forward, position] = view.axes();
+                            let frame = crate::fsrfg::Frame {
+                                swap_chain,
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: bare.unwrap_or(&pictures.kept),
+                                output: &pictures.generated[0],
+                                size,
+                                format,
+                                render: inputs.render,
+                                jitter: inputs.jitter,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                fov: inputs.fov,
+                                frame_ms,
+                                reset,
+                                position,
+                                up,
+                                right,
+                                forward,
+                                hudless: hudless.as_ref(),
+                            };
+                            failure = context.generate(list, &frame).err();
+                            if let (None, Some(bare)) = (&failure, bare) {
+                                let generated = &pictures.generated[..1];
+                                if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                                    }
+                                }
                             }
-                        });
-                        let [right, up, forward, position] = view.axes();
-                        let frame = crate::fsrfg::Frame {
-                            swap_chain,
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
-                            size,
-                            format,
-                            render: inputs.render,
-                            jitter: inputs.jitter,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            fov: inputs.fov,
-                            frame_ms,
-                            reset,
-                            position,
-                            up,
-                            right,
-                            forward,
-                            hudless: hudless.as_ref(),
-                        };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                        }
+                        Of::Mvfg(context) => {
+                            let bare = hudless.as_ref().filter(|h| {
+                                crate::mvfg::interface_ready() && {
+                                    let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                                }
+                            });
+                            let frame = crate::mvfg::Frame {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: bare.unwrap_or(&pictures.kept),
+                                outputs: active_generated,
+                                size,
+                                format,
+                                render: inputs.vectors_size,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                depth_inverted: inputs.depth_inverted,
+                                reset,
+                            };
+                            failure = context.generate(list, &frame).err();
+                            if let (None, Some(bare)) = (&failure, bare) {
+                                if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, active_generated, size, format) {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                    }
                                 }
                             }
                         }
                     }
-                    Of::Mvfg(context) => {
-                        let bare = hudless.as_ref().filter(|h| {
-                            crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: bare.unwrap_or(&pictures.kept),
-                            outputs: active_generated,
-                            size,
-                            format,
-                            render: inputs.vectors_size,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
-                        };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, active_generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
-                                }
-                            }
-                        }
+                    let to_show: Vec<_> = active_generated
+                        .iter()
+                        .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                        .collect();
+                    list.ResourceBarrier(&to_show);
+                    if let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
                     }
                 }
-                let to_show: Vec<_> = active_generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+                list.Close()
+            })()
+        };
+        match closed {
+            Ok(()) => Some(own),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: a list of ours did not close");
+                None
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else { return false };
+    let ran = match recorded {
+        Some(own) => p.submit_list(host, own),
+        None => false,
+    };
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -2574,39 +2661,50 @@ pub(crate) fn present(
                 );
             }
         }
-        // The title's picture is in ours: shown from there, once.
+        // The title's picture is in ours: flush any prior slot and show this one.
+        p.catch_up(host);
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, slot, Shown::Kept);
+        p.write_slot = 1 - slot;
         return true;
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.write_slot = 1 - slot;
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // Queue the entire batch (Generated(0..each) + Kept) on the continuous
-    // pacing clock anchored to `last_shown` so `catch_up()` + `Generated(0)`
-    // never burst two SwapChain presents back-to-back.
+    // Double-buffered continuous phase-locked clock: append this slot's batch
+    // right after the previous slot's last scheduled deadline (or `last_shown`)
+    // with gentle queue-depth feedback so pacing stays flat and latency stays
+    // bounded to <= 1 frame without `catch_up()` interruptions.
     let gen_fence = p.sent;
+    let submit_now = Instant::now();
     let base_step = p.interval / (each + 1);
-    let first_at = match p.last_shown {
-        Some(prev) => (prev + base_step).max(now),
-        None => now,
-    };
-    // Soft Frame Brake: if `first_at` was pushed ahead of `now`, gently compress
-    // spacing (0.85x) so `Kept` still finishes cleanly before the next title frame.
-    let step = if first_at > now {
-        base_step.mul_f32(0.85)
-    } else {
+    let prev_queued = p.waiting.len() as u32;
+    let step = if prev_queued == 0 {
         base_step
+    } else if prev_queued <= each {
+        base_step.mul_f32(0.95)
+    } else {
+        base_step.mul_f32(0.88)
     };
-    // Anchor shifts only by GPU generation completion time (`gen_fence`).
-    p.anchor = pace_from_made().then_some((gen_fence, now));
-    for k in 0..each {
-        p.waiting.push_back((first_at + step * k, Shown::Generated(k as usize)));
+    let clock_base = p
+        .waiting
+        .back()
+        .map(|&(at, _, _)| at)
+        .or(p.last_shown)
+        .unwrap_or(submit_now);
+    let first_at = (clock_base + step).max(submit_now);
+    // Only arm `anchor` when no older slot is still queued ahead of this batch.
+    if prev_queued == 0 {
+        p.anchor = pace_from_made().then_some((gen_fence, submit_now));
     }
-    p.waiting.push_back((first_at + step * each, Shown::Kept));
+    for k in 0..each {
+        p.waiting.push_back((first_at + step * k, slot, Shown::Generated(k as usize)));
+    }
+    p.waiting.push_back((first_at + step * each, slot, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2679,9 +2777,16 @@ fn pacer() {
             let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
+                // Only shift the schedule if GPU generation actually finished
+                // AFTER the first queued frame's target timestamp.
+                let now = Instant::now();
+                if let Some(&(front_at, _, _)) = p.waiting.front()
+                    && now > front_at
+                {
+                    let overshoot = (now - front_at).min(most);
+                    for (at, _, _) in p.waiting.iter_mut() {
+                        *at += overshoot;
+                    }
                 }
             } else if let Some(ev) = fence_event {
                 let fence = p.fence.clone();
@@ -2705,7 +2810,7 @@ fn pacer() {
                 continue;
             }
         }
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|&(at, _, _)| at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2726,11 +2831,11 @@ fn pacer() {
                     }
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                        && let Some((slot, shown, skipped)) = take_due_slot(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, slot, shown);
                     }
                     presenting
                 }
