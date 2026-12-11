@@ -113,6 +113,17 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         frame: crate::frame::current(),
     };
     let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Ignore smaller secondary G-buffers (mirrors, planar reflections, PiP)
+    // while a larger main-scene G-buffer was bound in the last couple of
+    // frames; otherwise they overwrite `SEEN` and trigger an OpenRR <-> OpenSR
+    // recreation loop (which also tears down DLSS-G).
+    if let Some(prev) = slot.as_ref() {
+        let new_area = u64::from(seen.size[0]) * u64::from(seen.size[1]);
+        let prev_area = u64::from(prev.size[0]) * u64::from(prev.size[1]);
+        if new_area < prev_area && seen.frame.saturating_sub(prev.frame) <= 2 {
+            return;
+        }
+    }
     if slot.is_none() {
         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
     }
