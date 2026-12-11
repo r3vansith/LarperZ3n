@@ -2,6 +2,13 @@
 
 All notable changes to **LarperZ3n** (AMD RDNA 4 & Zen 3–tuned fork of [`larpcity/larp`](https://github.com/larpcity/larp)) are documented in this file.
 
+## [v0.1.8] — 2026-12-11
+### Added & Improved
+- **AVX2/BMI2 BCPack texture decoder (`#4764`):** Fast-path AVX2/BMI2 BC7 and BCPack decoding (`crates/larp-formats/src/bcpack/avx2.rs`, `bc7_fast.rs`, 59/59 unit tests passing) to accelerate texture streaming on modern x86-64 CPUs.
+- **Dynamic descriptor wrap-around (`#5930`):** Safer descriptor allocation wrap-around in `crates/larp-gpu/src/descriptor/host.rs` for long gameplay sessions and rapid scene transitions.
+- **Modular `Setup-LarperZ3n` launcher & BYO-DLL scanner (`tools/setup-larperzen/`):** Resizable tonal-graphite UI with built-in **Play** bar, `F10 / settings.ini` and `PUNKSCALER / OptiScaler.ini` editors, GitHub Releases API updater with SHA-256 verification, and local Bring-Your-Own-DLL scanner (zero proprietary DLL redistribution).
+- **Validation:** Verified in-game with 0 errors/warnings and OpenRR FP8 `8,097+` continuous frames @ `6.32–6.49 ms` avg, 0 fallbacks.
+
 ## [v0.1.7-fase2] — 2026-12-11
 ### Added & Improved
 - **Multi-threaded coalesced texture detiling (`#3635` + `copy_block`):** Splits large texture detile workloads across up to 4 worker threads to reduce streaming frame-time spikes on 6-core CPUs.
