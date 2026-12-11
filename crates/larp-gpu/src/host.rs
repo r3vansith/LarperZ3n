@@ -13271,8 +13271,16 @@ static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+fn swap_chain_flags(waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = if TEARING.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    };
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -13292,6 +13300,8 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    waitable_flag: bool,
+    waitable: Option<crate::pacer::WaitableHandle>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -14294,7 +14304,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags(p.waitable_flag))
             };
             match resized {
                 Ok(()) => {
@@ -14326,6 +14336,11 @@ impl Host {
         {
             p.meter.frame(p.hwnd);
             return Some(false);
+        }
+        if crate::pacer::active()
+            && let Some(waitable) = p.waitable.as_ref()
+        {
+            waitable.wait();
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -14510,7 +14525,8 @@ impl Host {
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut waitable_flag = crate::pacer::enabled() && !crate::slfg::live();
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -14521,28 +14537,48 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: swap_chain_flags(waitable_flag).0 as u32,
                 ..Default::default()
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+            let make_swap_chain = |desc: &DXGI_SWAP_CHAIN_DESC1| -> windows::core::Result<IDXGISwapChain3> {
+                let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                match proxied {
+                    Some(Ok(swap_chain)) => {
+                        crate::slfg::swap_chain_made(true, None);
+                        Ok(swap_chain)
+                    }
+                    Some(Err(e)) => {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, desc, None, None)?
+                            .cast::<IDXGISwapChain3>()
+                    }
+                    None => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, desc, None, None)?
+                        .cast::<IDXGISwapChain3>(),
                 }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+            };
+            let swap_chain = match make_swap_chain(&desc) {
+                Ok(sc) => sc,
+                Err(e) if waitable_flag => {
+                    tracing::info!(error = %e, "swap chain: retrying without FRAME_LATENCY_WAITABLE_OBJECT");
+                    waitable_flag = false;
+                    desc.Flags = swap_chain_flags(false).0 as u32;
+                    make_swap_chain(&desc)?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                Err(e) => return Err(e),
+            };
+            let waitable = if waitable_flag {
+                swap_chain.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+                    let _ = sc2.SetMaximumFrameLatency(2);
+                    crate::pacer::WaitableHandle::from_raw(sc2.GetFrameLatencyWaitableObject())
+                })
+            } else {
+                None
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -14600,6 +14636,8 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                waitable_flag,
+                waitable,
             })
         }
     }
