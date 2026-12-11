@@ -291,6 +291,7 @@ pub const SETTINGS: &[Setting] = &[
             c("fsr4 community", 4.0),
             c("helixsr", 5.0),
             c("xess", 6.0),
+            c("dlss-rr", 7.0),
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
