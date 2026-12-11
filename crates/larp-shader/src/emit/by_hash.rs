@@ -95,6 +95,10 @@ pub(super) struct Rules {
     /// the code and EXEC is each lane's guard. Without the rule a swizzle reads whatever the
     /// source lane's register holds.
     pub swizzle_exec: bool,
+    /// Keeps AMD pixel-shader `heap_handle` scalarization (`LARP_HEAP_FIRST_LANE` /
+    /// `dx.op.waveReadLaneFirst.i32`) off for this program even when enabled globally
+    /// on Windows AMD (#3834).
+    pub no_heap_first_lane: bool,
     /// Registers whose values coming into a join over one of its edges the console never
     /// reads ([`Unread`]): the lowering takes those edges for dead (`Lower::live_edges`), so a
     /// value without a host form there stops nothing. The entry's comment says why no lane
@@ -137,7 +141,13 @@ pub(super) fn rules(c: &Container) -> Rules {
 thread_local! {
     /// The rules of the program being emitted on this thread ([`enter`]).
     static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
+        const {
+            std::cell::Cell::new(Rules {
+                swizzle_exec: false,
+                no_heap_first_lane: false,
+                unread: &[],
+            })
+        };
 }
 
 /// Restores the rules that held before [`enter`] when dropped.
@@ -476,9 +486,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules {
+            swizzle_exec,
+            no_heap_first_lane,
+            unread,
+        } = r;
         f.u64(2);
         f.bool(swizzle_exec);
+        f.bool(no_heap_first_lane);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
             f.usize(*join);

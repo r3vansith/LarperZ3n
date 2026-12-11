@@ -709,7 +709,8 @@ impl Shader {
             sampler,
             nonuniform,
             props,
-            super::lower::heap_first_lane_enabled(),
+            super::lower::heap_first_lane_enabled()
+                && !super::by_hash::current().no_heap_first_lane,
         )
     }
 

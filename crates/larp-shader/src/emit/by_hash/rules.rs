@@ -14,6 +14,7 @@
         "2da4beb386509b77 CS_AlphTransmissionPrefilterMip",
         Rules {
             swizzle_exec: true,
+            no_heap_first_lane: false,
             unread: &[],
         },
     ),
@@ -47,6 +48,7 @@
         "0ae69044bfd15035 CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x5754
                 Unread {
@@ -63,6 +65,7 @@
         "be85f65a58656cec CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x575c
                 Unread {
@@ -80,6 +83,7 @@
         "4e69dc8770bf27fc CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x4ad4
                 Unread {
@@ -101,6 +105,7 @@
         "a73284b60aa303ed CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x4c4c
                 Unread {
@@ -122,6 +127,7 @@
         "f018c205b5199d39 CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x4c1c
                 Unread {
@@ -143,6 +149,7 @@
         "203f78efece5bbdf CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x4694
                 Unread {
@@ -164,6 +171,7 @@
         "52ab310c43b9f99c CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x47d4
                 Unread {
@@ -185,6 +193,7 @@
         "a1266cc7391ae0d6 CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x47e4
                 Unread {
@@ -209,6 +218,7 @@
         "3d10c5ac254b9a3d CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[
                 // to 0x2d14
                 Unread {
@@ -236,11 +246,28 @@
         "11eeb27c2d15980d CS_PrescalarizeLightLoop_68be7063_Wrapped",
         Rules {
             swizzle_exec: false,
+            no_heap_first_lane: false,
             unread: &[Unread {
                 join: 0x280,
                 from: 0xe4,
                 regs: &[Reg::V(15), Reg::V(16), Reg::V(17), Reg::V(18)],
             }],
+        },
+    ),
+    // PS_PBR_MATERIAL_EMISSIVE_RETROREFLECTION (#3834): inside its clustered lighting loop,
+    // cubemap/reflection descriptor indices (`TextureCube<4xF32>`) are loaded per pixel from
+    // the light buffer, and vehicle headlight/taillight silhouette edges mix helper lanes with
+    // live lanes in the same host wave. Scalarizing heap handles with `waveReadLaneFirst.i32`
+    // (`LARP_HEAP_FIRST_LANE=1` on Windows AMD) clobbers descriptor indices across the wave and
+    // causes severe sawtooth shimmering along emissive edges. Keeping `heap_first_lane` off for
+    // this shader eliminates #3834 while preserving the AMD #151/#636 workaround everywhere else.
+    (
+        0x68de_a166_4fd5_36f4,
+        "785ec243988600c6 PS_PBR_MATERIAL_EMISSIVE_RETROREFLECTION",
+        Rules {
+            swizzle_exec: false,
+            no_heap_first_lane: true,
+            unread: &[],
         },
     ),
 ]
