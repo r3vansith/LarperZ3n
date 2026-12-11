@@ -1,9 +1,39 @@
 # LarperZ3n
 
-An AMD RDNA 4 & Zen 3–tuned fork of [`larpcity/larp`](https://github.com/larpcity/larp) focused on visual correctness, native Ray Reconstruction (`DLSS-D` / OpenRR) without DXGI vendor spoofing, GPU-aware frame pacing, and CPU/I/O efficiency on 6-core Ryzen systems.
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![CI](https://github.com/r3vansith/LarperZ3n/actions/workflows/ci.yml/badge.svg)](https://github.com/r3vansith/LarperZ3n/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/r3vansith/LarperZ3n)](https://github.com/r3vansith/LarperZ3n/releases/latest)
+
+An AMD RDNA 4 & Zen 3-tuned fork of [`larpcity/larp`](https://github.com/larpcity/larp) focused on visual correctness, native Ray Reconstruction (`DLSS-D` / OpenRR) without DXGI vendor spoofing, GPU-aware frame pacing, and CPU/I/O efficiency on 6-core Ryzen systems.
 
 > **License:** GPL-3.0 (see [`LICENSE`](LICENSE)).  
 > **Redistribution policy:** This repository contains **source code only**. No proprietary vendor SDKs (DLSS, FSR, XeSS, Streamline) or game assets are bundled or redistributed here.
+
+---
+
+## Quick Start (Recommended)
+
+1. Download the latest release from [**Releases**](https://github.com/r3vansith/LarperZ3n/releases/latest) (`Setup-LarperZ3n` + `larperzen-x86-64-v3.exe` or `larperzen-znver3.exe` for Ryzen 5000+ + `SDL3.dll` + `SHA256SUMS.txt`).
+2. Run **`Setup-LarperZ3n.cmd`** (`tools/setup-larperzen/`) to:
+   - Auto-detect CPU target (`znver3` on Ryzen 5000+ / `x86-64-v3` universal AVX2/BMI2) and verify `SHA256SUMS.txt`.
+   - Optionally install [**PUNKSCALER**](https://github.com/r3vansith/punkscaler) (`winmm.dll`) as a decoupled external plugin for OpenRR FP8 + FlipMeter DX12.
+   - Run the local **BYO-DLL scanner** (locates vendor DLLs you already own in local Steam/Epic/Xbox installs without redistributing proprietary binaries).
+   - Configure `settings.ini` / `OptiScaler.ini` and launch directly from the built-in Play bar.
+
+See [**`docs/RDNA4-TUNING.md`**](docs/RDNA4-TUNING.md) for full RDNA 4 configuration details and [**`CHANGELOG.md`**](CHANGELOG.md) for release history.
+
+---
+
+## Verified Benchmarks (AMD RDNA 4 + Zen 3)
+
+Tested on **AMD Radeon RX 9060 XT 16 GB (RDNA 4 / Navi 44)** + **AMD Ryzen 5 5600 (6c/12t Zen 3)** + **32 GB RAM** + **Windows 11 26H2** paired with PUNKSCALER (`winmm.dll`, `Dxgi = false`):
+
+| Metric | Measured Result |
+|---|---|
+| Base -> 4x Frame Generation (FlipMeter DX12) | **29 -> 116 FPS** (`8.6 ms` flat pacing, `0.6-1.0 ms` median delta) |
+| OpenRR FP8 stability (`v0.1.7` 83-min session) | **44,699 continuous frames** @ `6.46 ms` avg, `0` errors, `0` fallbacks |
+| OpenRR FP8 stability (`v0.1.8` `#4764`+`#5930`) | **8,097+ continuous frames** @ `6.32-6.49 ms` avg, `0` errors/fallbacks |
+| Interiors & planar mirrors | `0` `OpenRR <-> OpenSR` ping-pong loops or FG resets |
 
 ---
 
@@ -19,7 +49,7 @@ An AMD RDNA 4 & Zen 3–tuned fork of [`larpcity/larp`](https://github.com/larpc
 
 ### 2. Native NGX `DLSS-D` / OpenRR Integration (`Dxgi = false`)
 - Full G-buffer guide capture & decode (`gbuffer.rs`, `rrdecode.rs`, `watermask.rs`, `rrspec.rs`, `rrhold.rs`, `rrfixes.rs`) with `dlss-rr` exposed in `F10` / `settings.ini` without requiring NVIDIA vendor spoofing.
-- **Anti-ping-pong mirror/interior fix:** `gbuffer.rs` ignores smaller secondary planar reflection G-buffers while a fresh main G-buffer (≤2 frames) is active, eliminating `OpenRR ↔ OpenSR` fallback loops and FG resets in interiors.
+- **Anti-ping-pong mirror/interior fix:** `gbuffer.rs` ignores smaller secondary planar reflection G-buffers while a fresh main G-buffer (<= 2 frames) is active, eliminating `OpenRR <-> OpenSR` fallback loops and FG resets in interiors.
 - Designed to pair cleanly with [**PUNKSCALER**](https://github.com/r3vansith/punkscaler) as a strictly decoupled external plugin (`winmm.dll`) for OpenRR FP8 and FlipMeter DX12.
 
 ### 3. Native GPU-Aware Frame Pacer & Submit Pipeline
@@ -27,6 +57,7 @@ An AMD RDNA 4 & Zen 3–tuned fork of [`larpcity/larp`](https://github.com/larpc
 - **`submitahead.rs` (`LARP_SUBMIT_AHEAD`):** Dedicated `larp-submit-ahead` thread to overlap command preparation and submission.
 
 ### 4. CPU, Memory & I/O Optimizations (Zen 3 / 6-Core Friendly)
+- **AVX2/BMI2 BCPack & BC7 decoder (`#4764`) + dynamic descriptor wrap-around (`#5930`):** Fast-path SIMD texture decoding (`bcpack/avx2.rs`, `bc7_fast.rs`, 59/59 unit tests passing) and safer descriptor wrap-around for long sessions.
 - **Paged descriptor table (`descriptor/entries.rs`, `LARP_VIEWS_TABLE_TRIM=1`):** 4096-entry paged table with bitset tracking to keep long-session memory flat.
 - **Audio & barrier hot-paths:** `#2264` (AVX2+FMA partitioned DSP convolution), `#1485` (global barrier subsumption), `#3035` (once-per-frame mip trim fast-path), `#3372` (bounded release device wait).
 - **Streaming & descriptor throughput:** `#3635` + `copy_block` (multi-threaded coalesced texture detiling across up to 4 threads), `#3859` (8-shard unlocked `heapfeed.rs`, `LARP_OPT_FEED_UNLOCKED`), `#4434` (single-compile shader queue), `#5145` (staging slot clear), `#4726` (immediate stale span release), `#5356` (DirectStorage 10 GiB free-space guard).
@@ -43,7 +74,7 @@ An AMD RDNA 4 & Zen 3–tuned fork of [`larpcity/larp`](https://github.com/larpc
 Open a Developer Command Prompt (or call `vcvars64.bat`):
 
 ```bat
-REM Universal modern x86-64 build (AVX2 / BMI2 — recommended for redistribution)
+REM Universal modern x86-64 build (AVX2 / BMI2 - recommended for redistribution)
 set RUSTFLAGS=-C target-cpu=x86-64-v3
 cargo build --profile znver3 --locked --bin larp
 
@@ -78,6 +109,6 @@ LarperZ3n works standalone with native FSR 4, or paired with [**PUNKSCALER**](ht
 ---
 
 ## Credits & Upstream Projects
-- [`larpcity/larp`](https://github.com/larpcity/larp) — core emulator & upstream patches (GPL-3.0)
-- [`RicerBoy/DropItLikeItsHot`](https://github.com/RicerBoy/DropItLikeItsHot) — G-buffer/RR decode, `watermask`/`rrspec`/`rrhold`, `submitahead`, `entries.rs`, `interphigh` (GPL-3.0)
-- `larp-amd` / `cnf-larp-amd` — AMD wave32/wave64 & RDNA foundation patches
+- [`larpcity/larp`](https://github.com/larpcity/larp) - core emulator & upstream patches (GPL-3.0)
+- [`RicerBoy/DropItLikeItsHot`](https://github.com/RicerBoy/DropItLikeItsHot) - G-buffer/RR decode, `watermask`/`rrspec`/`rrhold`, `submitahead`, `entries.rs`, `interphigh` (GPL-3.0)
+- `larp-amd` / `cnf-larp-amd` - AMD wave32/wave64 & RDNA foundation patches
