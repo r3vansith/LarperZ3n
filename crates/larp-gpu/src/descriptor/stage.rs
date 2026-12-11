@@ -2080,6 +2080,13 @@ pub(crate) fn forgot(i: u32, generation: u32) {
     }
 }
 
+/// Whether a list's kept view answers for entry `i` of the views' table at
+/// `generation` (`super::Views`: such an entry is in use and is not aged
+/// out). Loads alone; called under the views' lock, as [`forgot`] is.
+pub(crate) fn holds(i: u32, generation: u32) -> bool {
+    entry_made(i).is_some_and(|e| answers(e.key.load(Acquire), generation))
+}
+
 /// Whether `view` is one the title made of no resource: a null view of its
 /// own. It keeps one for each kind of view a shader declares (shader and
 /// unordered views of 1D, 2D, cube or 2D array, and 3D textures and of

@@ -15,6 +15,17 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read a switch that is on by default: on when unset, else as [`on`] reads
+/// it (`0`, `off`, `false`, `no` or an empty value turn it off).
+pub fn on_by_default(name: &str) -> bool {
+    value_on_by_default(name, std::env::var_os(name).as_deref())
+}
+
+/// [`on_by_default`] from a value already read (`None`: unset).
+pub fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
+    value.is_none() || value_on(name, value)
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -51,7 +62,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on};
+    use super::{Said, said, value_on, value_on_by_default};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -102,5 +113,15 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn on_by_default_reads_unset_as_on_and_off_words_as_off() {
+        let on = |value: Option<&str>| value_on_by_default("LARP_TEST", value.map(OsStr::new));
+        assert!(on(None), "unset");
+        assert!(on(Some("1")), "\"1\"");
+        assert!(!on(Some("0")), "\"0\", the documented off");
+        assert!(!on(Some(" off ")), "\"off\"");
+        assert!(!on(Some("")), "empty");
     }
 }

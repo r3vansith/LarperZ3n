@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+mod entries;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
@@ -564,12 +565,12 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Each entry's view and generation, and the entries free for reuse
+    /// (in pages, given back when empty: [`entries`]).
+    list: entries::Entries,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
-    free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
@@ -580,10 +581,9 @@ struct Views {
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
+    list: entries::Entries::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
@@ -869,12 +869,21 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1 << 20)
+        let cap = match std::env::var("LARP_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(1) => 1 << 20,
+            Some(n) => n,
+            None if entries::trim() => 1 << 20,
+            None => 0,
+        };
+        tracing::info!(cap, "views: entries of views without a resource kept (LARP_OWNERLESS_VIEWS; 0: all)");
+        cap
     })
 }
+
+/// Views without a resource looked at, at most, for each one made past the
+/// cap ([`Views::entry_kept`]): a bound on the work of one making when most
+/// of them are in use.
+const OWNERLESS_LOOKS: usize = 64;
 
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
@@ -899,19 +908,45 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
+        let aged: Option<fn(u32, u32) -> bool> = entries::trim().then_some(stage::holds);
+        self.entry_kept(view, ownerless_cap(), aged)
     }
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
-    /// without a resource (0: all).
-    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
-        if ownerless && fresh {
+    /// without a resource (0: all). With `aged` (`LARP_VIEWS_TABLE_TRIM`)
+    /// the oldest is freed only if it was not used since it was last looked
+    /// at (made, its view read through a record, the title writing it
+    /// again, or a list's kept view of it: `aged`, [`stage::holds`]).
+    fn entry_kept(&mut self, view: View, cap: usize, aged: Option<fn(u32, u32) -> bool>) -> [u32; 2] {
+        let (words, ownerless) = match self.index.entry(view) {
+            std::collections::btree_map::Entry::Occupied(there) => {
+                let i = *there.get();
+                return [i, self.list.written_again(i)];
+            }
+            std::collections::btree_map::Entry::Vacant(place) => {
+                let view = place.key();
+                let ownerless = cap != 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+                let (i, generation) = self.list.add(view.clone());
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    self.by_resource.entry(r).or_default().push(i);
+                }
+                place.insert(i);
+                ([i, generation], ownerless)
+            }
+        };
+        if ownerless {
             self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
+            let mut looks = 0;
+            while self.ownerless.len() > cap && looks < OWNERLESS_LOOKS {
+                looks += 1;
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                if let Some(held) = aged
+                    && (self.list.take_used(i, generation) || held(i, generation))
+                {
+                    entries::count(entries::KEPT_AS_USED);
+                    self.ownerless.push_back((i, generation));
+                    continue;
+                }
                 self.free_ownerless(i, generation);
             }
         }
@@ -920,45 +955,65 @@ impl Views {
 
     /// Frees entry `i` if it still holds the view it had at `generation`
     /// (it may have been freed and made again for another view since).
-    /// A slot still naming that generation reads as no view. The host
-    /// descriptor stays until the title writes the slot again: these are
-    /// the oldest of a million, and a placed view is rewritten within a
-    /// frame, so telling the heap pass to remake them would null a slot
-    /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Some((view, current)) = self.list.get(i) else {
             return;
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
+        if current != generation || self.index.get(view) != Some(&i) {
             return;
         }
+        let view = view.clone();
         self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
+        self.list.remove(i);
+        entries::count(entries::AGED_OUT);
+        stage::forgot(i, generation);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
-                i
-            }
+    /// The title released `resource`: frees the entries of the views that
+    /// name it, telling `ended` each one's number and the generation it had.
+    fn forget_resource(&mut self, resource: usize, mut ended: impl FnMut(u32, u32)) {
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return;
         };
-        [i, self.list[i as usize].1]
+        for i in entries {
+            let Some((view, generation)) = self.list.get(i).map(|(v, g)| (v.clone(), g)) else {
+                continue;
+            };
+            if !view.resources().contains(&resource) {
+                continue;
+            }
+            let std::collections::btree_map::Entry::Occupied(at) = self.index.entry(view) else {
+                continue;
+            };
+            if *at.get() != i {
+                continue;
+            }
+            let (view, _) = at.remove_entry();
+            self.free_unindexed(i, &view, resource);
+            ended(i, generation);
+        }
+    }
+
+    /// Frees entry `i`, of `view` (out of the index already), which names
+    /// `resource` the title released. With `LARP_VIEWS_TABLE_TRIM` the
+    /// view's other resource (a counter) forgets the entry too.
+    fn free_unindexed(&mut self, i: u32, view: &View, resource: usize) {
+        self.list.remove(i);
+        entries::count(entries::FREED_WITH_RESOURCE);
+        if !entries::trim() {
+            return;
+        }
+        for other in view.resources() {
+            if other == 0 || other == resource {
+                continue;
+            }
+            if let Some(named) = self.by_resource.get_mut(&other) {
+                named.retain(|&e| e != i);
+                if named.is_empty() {
+                    self.by_resource.remove(&other);
+                }
+            }
+        }
     }
 }
 
@@ -1008,7 +1063,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
+    for view in views.index.keys() {
         match view {
             View::Constant(..) => constants += 1,
             View::Placed(..) => placed += 1,
@@ -1016,9 +1071,9 @@ pub(crate) fn views_kept() -> [u64; 8] {
         }
     }
     [
-        views.list.len() as u64,
-        views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        u64::from(views.list.len()),
+        views.list.free_len() as u64,
+        views.list.bytes()
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
@@ -1453,25 +1508,11 @@ pub(crate) fn forget(resource: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
+    let mut log = None;
+    views.forget_resource(resource, |i, generation| {
+        let ended = log.get_or_insert_with(|| ENDED.lock().unwrap_or_else(|e| e.into_inner()));
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1480,7 +1521,7 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
-    }
+    });
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1488,9 +1529,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list.read(i, generation)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
