@@ -60,6 +60,12 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// What the store leaves free on its drive: the rest of the cache, the
+/// logs and a page file on the same drive need room too, and a full drive
+/// fails far from the store (#5223).
+const KEEP_FREE: u64 = 10 << 30;
+/// Bytes stored between two looks at the drive's free space.
+const LOOK_EVERY: u64 = 256 << 20;
 /// Most entries the index holds in memory, whatever the data cap: an
 /// entry is a 48-byte key and a 24-byte place, plus the map's control
 /// byte, and this many fill 2^20 buckets at the map's 7/8 load, so the
@@ -457,8 +463,30 @@ fn append_entry(
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
+struct Room {
+    limit: u64,
+    look_at: u64,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self { limit: 0, look_at: 0 }
+    }
+
+    fn allows(&mut self, end: u64, len: u64, free: impl FnOnce() -> Option<u64>) -> bool {
+        let after = end.saturating_add(len);
+        if after > self.look_at {
+            self.limit = free().map_or(end, |free| end.saturating_add(free.saturating_sub(KEEP_FREE)));
+            self.look_at = end.saturating_add(LOOK_EVERY);
+        }
+        after <= self.limit
+    }
+}
+
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
+    let mut room = Room::new();
+    let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,6 +501,22 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
+        if !room.allows(files.data_end, len, || {
+            let free = crate::modules::storage::disk_free(&dir);
+            (free != u64::MAX).then_some(free)
+        }) {
+            if !FULL.swap(true, Relaxed) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    gb = files.data_end >> 30,
+                    keep_free_gb = KEEP_FREE >> 30,
+                    "dstorage store: its drive is nearly full; nothing more is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+            continue;
+        }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
