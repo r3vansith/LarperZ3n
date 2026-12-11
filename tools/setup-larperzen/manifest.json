@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 1,
+  "project": "LarperZ3n",
+  "repos": {
+    "larperzen": {
+      "owner": "r3vansith",
+      "repo": "LarperZ3n",
+      "releasesLatestApi": "https://api.github.com/repos/r3vansith/LarperZ3n/releases/latest",
+      "repoUrl": "https://github.com/r3vansith/LarperZ3n",
+      "checksumAsset": "SHA256SUMS.txt",
+      "assets": {
+        "x86-64-v3": "larperzen-x86-64-v3.exe",
+        "znver3": "larperzen-znver3.exe",
+        "sdl3": "SDL3.dll"
+      }
+    },
+    "punkscaler": {
+      "owner": "r3vansith",
+      "repo": "punkscaler",
+      "releasesLatestApi": "https://api.github.com/repos/r3vansith/punkscaler/releases/latest",
+      "repoUrl": "https://github.com/r3vansith/punkscaler",
+      "checksumAsset": "SHA256SUMS.txt",
+      "assets": {
+        "proxy": "winmm.dll"
+      }
+    }
+  },
+  "modules": [
+    {
+      "id": "punkscaler",
+      "label": "PUNKSCALER RDNA 4 (winmm.dll + OptiScaler.ini preset)",
+      "defaultEnabled": true,
+      "description": "External decoupled DX12/Vulkan plugin providing OpenRR FP8 and AMD FlipMeter DX12. Never touches F10 or settings.ini."
+    },
+    {
+      "id": "fsr4",
+      "label": "FSR 4 / FidelityFX (bin\\fsr\\)",
+      "defaultEnabled": true,
+      "description": "AMD FidelityFX DX12 upscaler and frame generation DLLs (BYO-DLL)."
+    },
+    {
+      "id": "openrr_fp8",
+      "label": "OpenRR FP8 (Ray Reconstruction for AMD)",
+      "defaultEnabled": true,
+      "description": "Native NGX DLSS-D guide capture routed to OpenRR FP8 via PUNKSCALER with Dxgi = false (BYO-DLL)."
+    },
+    {
+      "id": "dlssg_xefg",
+      "label": "DLSSG-XeFG (Frame Gen 2x-4x + FlipMeter DX12)",
+      "defaultEnabled": true,
+      "description": "Pairs DLSSG-to-XeFG synthesis with AMD FlipMeter DX12 presentation (BYO-DLL)."
+    },
+    {
+      "id": "xess2",
+      "label": "XeSS 2 (bin\\xess\\)",
+      "defaultEnabled": false,
+      "description": "Intel XeSS 2 upscaler, XeFG and XeLL low-latency DLLs (BYO-DLL)."
+    },
+    {
+      "id": "preset_rdna4",
+      "label": "Preset settings.ini RDNA 4 (1080p / 1440p)",
+      "defaultEnabled": true,
+      "description": "Applies validated RDNA 4 settings (rt_local_shadows=low, sync_interval=0, borderless=on, upscaler=dlss-rr or fsr)."
+    }
+  ],
+  "byoDlls": [
+    {
+      "fileName": "nvngx_dlssd.dll",
+      "targetRelPath": "bin\\dlss\\nvngx_dlssd.dll",
+      "vendor": "NVIDIA NGX (DLSS Ray Reconstruction)",
+      "requiredBy": ["openrr_fp8"],
+      "minSizeBytes": 10485760,
+      "notes": "Required to expose dlss-rr guides to OpenRR FP8 without DXGI spoofing."
+    },
+    {
+      "fileName": "nvngx_dlss.dll",
+      "targetRelPath": "bin\\dlss\\nvngx_dlss.dll",
+      "vendor": "NVIDIA NGX (DLSS Super Resolution)",
+      "requiredBy": ["openrr_fp8"],
+      "optional": true,
+      "minSizeBytes": 10485760,
+      "notes": "Optional companion NGX library for DLSS-SR fallback."
+    },
+    {
+      "fileName": "nvngx_dlssg.dll",
+      "targetRelPath": "bin\\dlss\\nvngx_dlssg.dll",
+      "vendor": "NVIDIA NGX (DLSS Frame Generation)",
+      "requiredBy": ["dlssg_xefg"],
+      "optional": true,
+      "minSizeBytes": 1048576,
+      "notes": "Optional NGX FG library if switching FG input providers."
+    },
+    {
+      "fileName": "amd_fidelityfx_loader_dx12.dll",
+      "targetRelPath": "bin\\fsr\\amd_fidelityfx_loader_dx12.dll",
+      "vendor": "AMD FidelityFX SDK",
+      "requiredBy": ["fsr4"],
+      "minSizeBytes": 16384,
+      "notes": "FidelityFX DX12 dynamic loader."
+    },
+    {
+      "fileName": "amd_fidelityfx_upscaler_dx12.dll",
+      "targetRelPath": "bin\\fsr\\amd_fidelityfx_upscaler_dx12.dll",
+      "vendor": "AMD FidelityFX SDK",
+      "requiredBy": ["fsr4"],
+      "minSizeBytes": 1048576,
+      "notes": "FidelityFX DX12 upscaler backend (FSR 3.1 / FSR 4)."
+    },
+    {
+      "fileName": "amd_fidelityfx_framegeneration_dx12.dll",
+      "targetRelPath": "bin\\fsr\\amd_fidelityfx_framegeneration_dx12.dll",
+      "vendor": "AMD FidelityFX SDK",
+      "requiredBy": ["fsr4"],
+      "optional": true,
+      "minSizeBytes": 1048576,
+      "notes": "FidelityFX DX12 native frame generation backend."
+    },
+    {
+      "fileName": "libxess_fg.dll",
+      "targetRelPath": "bin\\xess\\libxess_fg.dll",
+      "vendor": "Intel XeSS SDK",
+      "requiredBy": ["dlssg_xefg", "xess2"],
+      "minSizeBytes": 1048576,
+      "notes": "Intel XeFG runtime used by DLSSG-XeFG and native XeSS FG."
+    },
+    {
+      "fileName": "libxell.dll",
+      "targetRelPath": "bin\\xess\\libxell.dll",
+      "vendor": "Intel XeSS SDK",
+      "requiredBy": ["xess2"],
+      "optional": true,
+      "minSizeBytes": 65536,
+      "notes": "Intel XeLL low-latency runtime."
+    },
+    {
+      "fileName": "libxess.dll",
+      "targetRelPath": "bin\\xess\\libxess.dll",
+      "vendor": "Intel XeSS SDK",
+      "requiredBy": ["xess2"],
+      "optional": true,
+      "minSizeBytes": 1048576,
+      "notes": "Intel XeSS Super Resolution runtime."
+    }
+  ],
+  "scanRoots": [
+    "C:\\Program Files (x86)\\Steam\\steamapps\\common",
+    "C:\\Program Files\\Steam\\steamapps\\common",
+    "C:\\XboxGames",
+    "C:\\Program Files\\Epic Games",
+    "C:\\GOG Games",
+    "C:\\Games",
+    "D:\\SteamLibrary\\steamapps\\common",
+    "D:\\Games",
+    "D:\\XboxGames",
+    "E:\\SteamLibrary\\steamapps\\common",
+    "E:\\Games"
+  ]
+}
