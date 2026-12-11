@@ -2001,3 +2001,22 @@ mod tests {
         assert_eq!(&norm_uav[12..], &[0; 4]);
     }
 }
+
+/// A descriptor table entry bound by a pipeline (`crate::rrspec`).
+pub(crate) struct TableView {
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) view: View,
+}
+
+/// Texture resource and whether it is unordered access, resolving placed views (`crate::rrspec`).
+pub(crate) fn texture_of(view: &View) -> Option<(usize, bool)> {
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_ref().unwrap_or(view);
+    let texture = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_none();
+    match view {
+        View::Shader(r, _) if texture(r) => Some((*r, false)),
+        View::Unordered(r, _, _) if texture(r) => Some((*r, true)),
+        _ => None,
+    }
+}

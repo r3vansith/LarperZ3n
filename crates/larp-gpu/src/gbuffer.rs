@@ -136,6 +136,8 @@ pub(crate) struct Guides {
     pub targets: [This; 3],
     /// The albedo target was bound sRGB (read through an sRGB view).
     pub albedo_srgb: bool,
+    /// Size of the G-buffer targets.
+    pub size: [u32; 2],
 }
 
 /// The guides for a `render`-sized scene; why not if there are none.
@@ -152,6 +154,7 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
     Ok(Guides {
         targets,
         albedo_srgb: seen.albedo_srgb,
+        size: seen.size,
     })
 }
 

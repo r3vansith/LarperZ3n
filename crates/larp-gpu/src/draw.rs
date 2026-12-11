@@ -4177,6 +4177,9 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if let Some(trace) = crate::rrspec::trace_of(p) {
+            crate::rrspec::traced(trace, &self.table_views(p, true));
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4239,6 +4242,38 @@ impl State {
     /// picks by a root constant (a range of several views is named by its
     /// first; a view the program reaches by a heap index it computes is not
     /// here).
+    /// Unconditional table view lookup for `crate::rrspec` (works in release builds too).
+    fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::descriptor::TableView> {
+        let roots = self.roots_ref(compute);
+        let mut out = Vec::new();
+        for stage in &p.stages {
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    continue;
+                };
+                let mut entries: Vec<u32> = table_plan
+                    .named
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.is_some())
+                    .map(|(k, _)| k as u32)
+                    .collect();
+                for index in &table_plan.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                }
+                entries.sort_unstable();
+                entries.dedup();
+                for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
+                    if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
+                        out.push(crate::descriptor::TableView { slot: table_plan.slot, entry: k, view });
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[cfg(feature = "diagnostics")]
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
         let roots = self.roots_ref(compute);
@@ -6945,6 +6980,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            if let Some(trace) = crate::rrspec::trace_of(p) {
+                crate::rrspec::traced(trace, &self.table_views(p, true));
+            }
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
