@@ -274,6 +274,7 @@ impl ConvolutionState {
         let acc_im = &mut self.fft_im[..HALF_BINS];
         acc_re.fill(0.0);
         acc_im.fill(0.0);
+        let use_avx2 = has_avx2_fma();
         for (rr, ri, ir, ii) in [
             (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
             (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
@@ -285,11 +286,13 @@ impl ConvolutionState {
                 .zip(ir.chunks_exact(HALF_BINS))
                 .zip(ii.chunks_exact(HALF_BINS))
             {
-                for b in 0..HALF_BINS {
-                    let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                    acc_re[b] += xr * ir_v - xi * ii_v;
-                    acc_im[b] += xr * ii_v + xi * ir_v;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: runtime AVX2 + FMA feature check succeeded and all slices have length HALF_BINS.
+                    unsafe { cmac_accumulate_avx2(acc_re, acc_im, xr, xi, ir_p, ii_p); }
+                    continue;
                 }
+                cmac_accumulate_scalar(acc_re, acc_im, xr, xi, ir_p, ii_p);
             }
         }
 
@@ -780,5 +783,116 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// Scalar complex multiply-accumulate: `acc += x * h` over `HALF_BINS`.
+#[inline]
+fn cmac_accumulate_scalar(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    ir_p: &[f32],
+    ii_p: &[f32],
+) {
+    for b in 0..HALF_BINS {
+        let (xrv, xiv, irv, iiv) = (xr[b], xi[b], ir_p[b], ii_p[b]);
+        acc_re[b] += xrv * irv - xiv * iiv;
+        acc_im[b] += xrv * iiv + xiv * irv;
+    }
+}
+
+/// Runtime AVX2+FMA 2x-unrolled complex multiply-accumulate (`larpcity/larp #2264`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn cmac_accumulate_avx2(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    ir_p: &[f32],
+    ii_p: &[f32],
+) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(HALF_BINS % 16 == 0);
+    debug_assert!(acc_re.len() >= HALF_BINS && acc_im.len() >= HALF_BINS);
+    debug_assert!(xr.len() >= HALF_BINS && xi.len() >= HALF_BINS);
+    debug_assert!(ir_p.len() >= HALF_BINS && ii_p.len() >= HALF_BINS);
+    let (dre, dim) = (acc_re.as_mut_ptr(), acc_im.as_mut_ptr());
+    let (xre, xim) = (xr.as_ptr(), xi.as_ptr());
+    let (hre, him) = (ir_p.as_ptr(), ii_p.as_ptr());
+    let mut i = 0usize;
+    unsafe {
+        while i < HALF_BINS {
+            let mut ar0 = _mm256_loadu_ps(dre.add(i));
+            let mut ai0 = _mm256_loadu_ps(dim.add(i));
+            let xr0 = _mm256_loadu_ps(xre.add(i));
+            let xi0 = _mm256_loadu_ps(xim.add(i));
+            let hr0 = _mm256_loadu_ps(hre.add(i));
+            let hi0 = _mm256_loadu_ps(him.add(i));
+
+            let mut ar1 = _mm256_loadu_ps(dre.add(i + 8));
+            let mut ai1 = _mm256_loadu_ps(dim.add(i + 8));
+            let xr1 = _mm256_loadu_ps(xre.add(i + 8));
+            let xi1 = _mm256_loadu_ps(xim.add(i + 8));
+            let hr1 = _mm256_loadu_ps(hre.add(i + 8));
+            let hi1 = _mm256_loadu_ps(him.add(i + 8));
+
+            ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+            ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+            ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+            ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+            ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+            ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+            ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+            ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+            _mm256_storeu_ps(dre.add(i), ar0);
+            _mm256_storeu_ps(dim.add(i), ai0);
+            _mm256_storeu_ps(dre.add(i + 8), ar1);
+            _mm256_storeu_ps(dim.add(i + 8), ai1);
+            i += 16;
+        }
+    }
+}
+
+#[inline(always)]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn avx2_cmac_matches_scalar() {
+    if !has_avx2_fma() {
+        return;
+    }
+    let mut state = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((state >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let xr: Vec<f32> = (0..HALF_BINS).map(|_| next()).collect();
+    let xi: Vec<f32> = (0..HALF_BINS).map(|_| next()).collect();
+    let hr: Vec<f32> = (0..HALF_BINS).map(|_| next()).collect();
+    let hi: Vec<f32> = (0..HALF_BINS).map(|_| next()).collect();
+    let mut s_re = vec![0.25f32; HALF_BINS];
+    let mut s_im = vec![-0.5f32; HALF_BINS];
+    let mut a_re = s_re.clone();
+    let mut a_im = s_im.clone();
+    cmac_accumulate_scalar(&mut s_re, &mut s_im, &xr, &xi, &hr, &hi);
+    unsafe { cmac_accumulate_avx2(&mut a_re, &mut a_im, &xr, &xi, &hr, &hi); }
+    for b in 0..HALF_BINS {
+        assert!((s_re[b] - a_re[b]).abs() < 1e-5, "re mismatch at {b}");
+        assert!((s_im[b] - a_im[b]).abs() < 1e-5, "im mismatch at {b}");
     }
 }

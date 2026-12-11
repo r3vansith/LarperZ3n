@@ -10276,7 +10276,11 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
+                                wait_long(self.event, "a host submission");
+                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                            }
                         }
                         stood(started);
                         working(true);
@@ -12828,7 +12832,6 @@ fn unfinished_flights() {
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         // SAFETY: an event of ours.
@@ -12836,7 +12839,7 @@ fn wait_long(event: HANDLE, what: &str) {
             return;
         }
         // SAFETY: a plain query.
-        if let Some(host) = host()
+        if let Some(host) = host_if_initialized()
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
         {
             fail(format_args!("host GPU device removed while {what} waited for the card"));

@@ -1885,10 +1885,30 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// Last title frame (plus one) for which [`submission`] trimmed the mip store.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame (`larpcity/larp #3035`).
+/// New kept textures enforce the same limit in `Store::release`. The caller holds
+/// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+}
+
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    let checked = frame() + 1;
+    if trimmed.load(Relaxed) < checked {
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

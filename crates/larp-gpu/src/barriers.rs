@@ -452,6 +452,18 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Whether `self` enforces every synchronization and cache-visibility edge
+    /// that `other` enforces when both appear in the same `Barrier` call (after
+    /// [`Read::host_access`] has normalized access pairs). larpcity/larp #1485.
+    fn subsumes(self, other: Global) -> bool {
+        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
+        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -1101,20 +1113,29 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.host_access();
         // Deduplicate identical global barriers (or collapse to `[FULL]` if any
         // entry is a full barrier) ÔÇö strictly equivalent per D3D12 spec.
+        // Deduplicate and subsume redundant global barriers (`larpcity/larp #1485`).
         if read.kept.len() > 1 {
-            if read.kept.iter().any(|g| *g == FULL) {
+            if read.kept.contains(&FULL) {
                 read.kept.clear();
                 read.kept.push(FULL);
             } else {
-                let mut w = 0usize;
+                let mut write = 0usize;
                 for r in 0..read.kept.len() {
                     let g = read.kept[r];
-                    if !read.kept[..w].contains(&g) {
-                        read.kept[w] = g;
-                        w += 1;
+                    if read.kept[..write].iter().any(|prev| prev.subsumes(g)) {
+                        continue;
                     }
+                    let mut keep = 0usize;
+                    for i in 0..write {
+                        if !g.subsumes(read.kept[i]) {
+                            read.kept[keep] = read.kept[i];
+                            keep += 1;
+                        }
+                    }
+                    read.kept[keep] = g;
+                    write = keep + 1;
                 }
-                read.kept.truncate(w);
+                read.kept.truncate(write);
             }
         }
         #[cfg(feature = "diagnostics")]
