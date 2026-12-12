@@ -2378,6 +2378,19 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Bit flags for `HostList::used_mask`: tracks which optional per-list
+/// mutex-guarded containers were actually written since the last `clear()`,
+/// so `HostList::clear()` skips locking untouched mutexes (~2,100 lists/frame).
+const USED_NAMED: u32 = 1 << 0;
+const USED_ENTRIES: u32 = 1 << 1;
+const USED_AWAY: u32 = 1 << 2;
+const USED_TWINS: u32 = 1 << 3;
+const USED_PIPELINES: u32 = 1 << 4;
+const USED_CARD_READS: u32 = 1 << 5;
+const USED_CARD_CONSTANTS: u32 = 1 << 6;
+const USED_NOTES: u32 = 1 << 7;
+const USED_SCRATCH: u32 = 1 << 8;
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -2419,6 +2432,8 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    /// Bitmask of optional mutex-guarded fields written since the last `clear()`.
+    used_mask: std::sync::atomic::AtomicU32,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -6841,6 +6856,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                used_mask: std::sync::atomic::AtomicU32::new(0),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -10845,6 +10861,13 @@ impl HostList {
         }
     }
 
+    #[inline(always)]
+    fn mark_used(&self, bit: u32) {
+        if self.used_mask.load(Ordering::Relaxed) & bit == 0 {
+            self.used_mask.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
@@ -10861,24 +10884,41 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let used = self.used_mask.swap(0, Ordering::Relaxed);
+        if used & USED_NAMED != 0 {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if used & USED_ENTRIES != 0 {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if used & USED_AWAY != 0 {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if used & USED_TWINS != 0 {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if used & USED_PIPELINES != 0 {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if used & USED_CARD_READS != 0 {
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if used & USED_CARD_CONSTANTS != 0
+            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        {
+        if used & USED_NOTES != 0 {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if used & USED_SCRATCH != 0 {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
@@ -10920,6 +10960,7 @@ impl HostList {
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
+            self.mark_used(USED_NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
@@ -10985,6 +11026,7 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        self.mark_used(USED_NAMED | USED_ENTRIES);
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
@@ -11039,6 +11081,7 @@ impl HostList {
                 None => {
                     away.push((copy.clone(), to));
                     self.has_away.store(true, Ordering::Relaxed);
+                    self.mark_used(USED_AWAY);
                 }
             }
             from
@@ -11071,6 +11114,7 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        self.mark_used(USED_TWINS);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
 
@@ -11105,6 +11149,7 @@ impl HostList {
         }
         self.holds_twin(twin);
         if !colour {
+            self.mark_used(USED_NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
@@ -11291,6 +11336,7 @@ impl HostList {
         unsafe {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
+        self.mark_used(USED_NOTES);
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -11350,6 +11396,7 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.mark_used(USED_PIPELINES);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -11411,6 +11458,7 @@ impl HostList {
             return None;
         }
         let room = len.next_multiple_of(256);
+        self.mark_used(USED_CARD_CONSTANTS | USED_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
@@ -11543,12 +11591,21 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        let (list_id, epoch) = self.refresh_key();
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        if list_id != 0 && refresh_lately_has(list_id, epoch, ptr, address, len) {
+            return;
+        }
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let key = (ptr, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+        drop(deferred);
+        if list_id != 0 {
+            refresh_lately_put(list_id, epoch, ptr, address, len);
         }
     }
 
@@ -11563,11 +11620,21 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        let (list_id, epoch) = self.refresh_key();
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let len_tag = len | (1usize << 63);
+        if list_id != 0 && refresh_lately_has(list_id, epoch, ptr, address, len_tag) {
+            return;
+        }
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
+        let key = (ptr, address, len_tag);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+        }
+        drop(deferred);
+        if list_id != 0 {
+            refresh_lately_put(list_id, epoch, ptr, address, len_tag);
         }
     }
 
@@ -11727,6 +11794,7 @@ impl HostList {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
         let host = host()?;
+        self.mark_used(USED_SCRATCH);
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
@@ -13250,6 +13318,52 @@ fn tex_used_lately_has(list_id: u64, key: usize) -> bool {
 #[inline(always)]
 fn tex_used_lately_put(list_id: u64, key: usize) {
     TEX_USED_LATELY.with(|r| r.borrow_mut().put(list_id, key));
+}
+
+struct RefreshLately {
+    slots: [(u64, u64, usize, usize, usize); 256],
+}
+
+impl RefreshLately {
+    const fn new() -> Self {
+        Self {
+            slots: [(0, 0, 0, 0, 0); 256],
+        }
+    }
+
+    #[inline(always)]
+    fn slot(ptr: usize, address: usize, len_tag: usize) -> usize {
+        let h = (ptr as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (address as u64).rotate_left(17)
+            ^ (len_tag as u64).rotate_left(37);
+        ((h ^ (h >> 32)) as usize) & 255
+    }
+
+    #[inline(always)]
+    fn has(&self, list_id: u64, epoch: u64, ptr: usize, address: usize, len_tag: usize) -> bool {
+        let s = &self.slots[Self::slot(ptr, address, len_tag)];
+        s.0 == list_id && s.1 == epoch && s.2 == ptr && s.3 == address && s.4 == len_tag
+    }
+
+    #[inline(always)]
+    fn put(&mut self, list_id: u64, epoch: u64, ptr: usize, address: usize, len_tag: usize) {
+        self.slots[Self::slot(ptr, address, len_tag)] = (list_id, epoch, ptr, address, len_tag);
+    }
+}
+
+thread_local! {
+    static REFRESH_LATELY: std::cell::RefCell<RefreshLately> = const { std::cell::RefCell::new(RefreshLately::new()) };
+}
+
+#[inline(always)]
+fn refresh_lately_has(list_id: u64, epoch: u64, ptr: usize, address: usize, len_tag: usize) -> bool {
+    REFRESH_LATELY.with(|r| r.borrow().has(list_id, epoch, ptr, address, len_tag))
+}
+
+#[inline(always)]
+fn refresh_lately_put(list_id: u64, epoch: u64, ptr: usize, address: usize, len_tag: usize) {
+    REFRESH_LATELY.with(|r| r.borrow_mut().put(list_id, epoch, ptr, address, len_tag));
 }
 
 const BUFFERS: u32 = 4;

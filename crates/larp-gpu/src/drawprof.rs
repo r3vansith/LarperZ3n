@@ -44,9 +44,13 @@ pub(crate) enum Bucket {
     D3dDraw = 5,
     CloseReset = 6,
     MutexLock = 7,
+    BindSetup = 8,
+    BindMemory = 9,
+    BindUserData = 10,
+    BindRoots = 11,
 }
 
-const COUNT: usize = 8;
+const COUNT: usize = 12;
 
 static NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
@@ -103,16 +107,22 @@ pub(crate) fn report(frames: f64) {
         - ms[Bucket::Inputs as usize]
         - ms[Bucket::D3dDraw as usize])
         .max(0.0);
+    let bind_setup = ms[Bucket::BindSetup as usize];
+    let bind_memory = ms[Bucket::BindMemory as usize];
+    let bind_userdata = ms[Bucket::BindUserData as usize];
+    let bind_roots = ms[Bucket::BindRoots as usize];
+    let bind_rem = (bind_other - bind_setup - bind_memory - bind_userdata - bind_roots).max(0.0);
     tracing::info!(
         "drawprof (CPU-ms/frame summed across threads): rec_total={rec_total:.2} ms | \
          setters={:.2} ms ({:.0}/f) | \
-         draw_total={:.2} ms ({:.0}/f) [bind={:.2} (tables={:.2}, other={bind_other:.2}), inputs={:.2}, d3d_draw={:.2} ({:.0}/f), other={draw_other:.2}] | \
+         draw_total={:.2} ms ({:.0}/f) [bind={:.2} ({:.0}/f) (tables={:.2}, other={bind_other:.2}: setup={bind_setup:.2}, mem={bind_memory:.2}, udata={bind_userdata:.2}, roots={bind_roots:.2}, rem={bind_rem:.2}), inputs={:.2}, d3d_draw={:.2} ({:.0}/f), other={draw_other:.2}] | \
          close_reset={:.2} ms ({:.0}/f) | mutex_lock={:.2} ms ({:.0}/f)",
         ms[Bucket::Setters as usize],
         n[Bucket::Setters as usize],
         ms[Bucket::DrawTotal as usize],
         n[Bucket::DrawTotal as usize],
         ms[Bucket::Bind as usize],
+        n[Bucket::Bind as usize],
         ms[Bucket::Tables as usize],
         ms[Bucket::Inputs as usize],
         ms[Bucket::D3dDraw as usize],
