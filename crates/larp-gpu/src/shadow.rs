@@ -1,4 +1,4 @@
-//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
+﻿//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
 //! memory"). Title buffers are title memory, which the host GPU cannot
 //! read, so a buffer a draw uses gets a persistent host buffer of its size
 //! on first use (system memory shaders may also write), and the ranges each
@@ -1598,46 +1598,81 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
+}
+
+fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    move |s| {
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        !s.owned
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    }
+}
+
+fn let_go_idle_from<T, F: Fn(&T) -> bool>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    prepare: impl FnOnce() -> F,
+    retire: impl FnOnce(Vec<Arc<T>>),
+) {
+    // Skip memory queries on an empty sweep and keep them outside the map lock.
+    if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let idle = prepare();
+    let gone: Vec<_> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        map.extract_if(.., |_, s| Arc::strong_count(s) == 1 && idle(s))
+            .map(|(_, s)| s)
+            .collect()
     };
     if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
+        retire(gone);
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
+    // Even a sweep with no evictions may find dead entries skipped by card_dirty.
+    if let Ok(mut carded) = carded.try_lock() {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
+fn retire_idle(gone: Vec<Arc<Shadow>>) {
+    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    crate::host::trail(|| {
+        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+    });
+    LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+    LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+        crate::host::retire_release_many(batch.len(), bytes, batch);
+    });
+}
+
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep oversized windows intact in their own batch.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
     }
 }
 

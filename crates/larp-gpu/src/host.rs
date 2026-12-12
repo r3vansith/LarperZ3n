@@ -1160,6 +1160,11 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         .push((started, bytes, Box::new(object)));
 }
 
+/// Retire a release-only batch after in-flight submissions in a single lock acquisition.
+pub(crate) fn retire_release_many<T: Send + 'static>(_entries: usize, bytes: usize, object: Vec<T>) {
+    retire_release(bytes, object);
+}
+
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
