@@ -1505,13 +1505,12 @@ fn table_constants(
     // closed (announced before, and the list's submission goes behind their
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
-    if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
-        && shadow.fed()
-    {
+    if let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size)) {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -5685,7 +5684,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
-            let _prof_build = crate::drawprof::span(crate::drawprof::Bucket::TablesBuild);
+            let _prof_build = crate::drawprof::span_detail(crate::drawprof::Bucket::TablesBuild);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -5789,16 +5788,48 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let staged = record.and_then(crate::descriptor::staged_record_from_raw);
-                let (entry, is_bytes) = match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
-                    Some(word) => {
-                        built.bytes.push(slot);
-                        (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
-                    }
-                    None => (
-                        self.list_entry_with_record(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?,
+                let raw_constant = record.and_then(crate::descriptor::constant_from_raw);
+                let (entry, is_bytes) = if raw_constant.is_some() {
+                    (
+                        self.list_entry_with_record(
+                            list,
+                            title(k),
+                            host,
+                            heap_key,
+                            staged_here,
+                            handle(k),
+                            None,
+                            raw_constant,
+                            entry_kind(e),
+                            reads.has(k),
+                            kept,
+                        )?,
                         false,
-                    ),
+                    )
+                } else {
+                    let staged = record.and_then(crate::descriptor::staged_record_from_raw);
+                    match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
+                        Some(word) => {
+                            built.bytes.push(slot);
+                            (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
+                        }
+                        None => (
+                            self.list_entry_with_record(
+                                list,
+                                title(k),
+                                host,
+                                heap_key,
+                                staged_here,
+                                handle(k),
+                                staged,
+                                None,
+                                entry_kind(e),
+                                reads.has(k),
+                                kept,
+                            )?,
+                            false,
+                        ),
+                    }
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
@@ -5827,7 +5858,7 @@ impl State {
             // whose work this build did.)
         }
         let _prof_stand = if stands {
-            Some(crate::drawprof::span(crate::drawprof::Bucket::TablesStand))
+            Some(crate::drawprof::span_detail(crate::drawprof::Bucket::TablesStand))
         } else {
             None
         };
@@ -6117,7 +6148,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
-        let _prof_put = crate::drawprof::span(crate::drawprof::Bucket::TablesPut);
+        let _prof_put = crate::drawprof::span_detail(crate::drawprof::Bucket::TablesPut);
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
@@ -6170,7 +6201,7 @@ impl State {
         } else {
             None
         };
-        self.list_entry_with_record(list, title, host, heap_key, staged_here, handle, record, kind, read, kept)
+        self.list_entry_with_record(list, title, host, heap_key, staged_here, handle, record, None, kind, read, kept)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6183,6 +6214,7 @@ impl State {
         staged_here: bool,
         handle: u64,
         record: Option<crate::descriptor::Record>,
+        raw_constant: Option<(u64, u32)>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6249,7 +6281,10 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
-        let view = match record {
+        let view = if let Some((address, size)) = raw_constant {
+            Some(View::Constant(address, size))
+        } else {
+            match record {
             Some(r) if staged_here => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
@@ -6320,6 +6355,7 @@ impl State {
                     count(elsewhere_kind);
                 }
                 view
+            }
             }
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });

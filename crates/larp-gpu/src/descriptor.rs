@@ -1628,6 +1628,21 @@ pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
     })
 }
 
+/// Decodes a constant buffer view directly from an already-read 32-byte slot (`[u64; 4]`)
+/// without re-reading title memory.
+#[inline]
+pub(crate) fn constant_from_raw(raw: [u64; 4]) -> Option<(u64, u32)> {
+    let tag = raw[0] as u32;
+    let generation = raw[1] as u32;
+    if tag == VIEW_TAG && generation >> KIND_SHIFT == CONSTANT {
+        let i = (raw[0] >> 32) as u32;
+        if let View::Constant(address, size) = constant_of(i, generation) {
+            return Some((address, size));
+        }
+    }
+    None
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

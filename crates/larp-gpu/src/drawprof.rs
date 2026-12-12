@@ -4,34 +4,42 @@
 //! Reports summed CPU thread milliseconds per frame (across recording threads)
 //! alongside call counts every 5 seconds in `host.rs`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
 const UNSET: u8 = 0;
 const OFF: u8 = 1;
 const ON: u8 = 2;
+const DETAIL: u8 = 3;
 
 static ENABLED: AtomicU8 = AtomicU8::new(UNSET);
 
 #[inline(always)]
+fn mode() -> u8 {
+    let m = ENABLED.load(Ordering::Relaxed);
+    if m == UNSET { init() } else { m }
+}
+
+#[inline(always)]
 pub(crate) fn enabled() -> bool {
-    match ENABLED.load(Ordering::Relaxed) {
-        ON => true,
-        OFF => false,
-        _ => init(),
-    }
+    mode() >= ON
 }
 
 #[cold]
-fn init() -> bool {
-    let on = std::env::var("LARP_DRAW_PROF")
-        .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
-        .unwrap_or(false);
-    ENABLED.store(if on { ON } else { OFF }, Ordering::Relaxed);
-    if on {
-        tracing::info!("drawprof: lightweight CPU recording profiler enabled (LARP_DRAW_PROF=1)");
+fn init() -> u8 {
+    let m = match std::env::var("LARP_DRAW_PROF").ok().as_deref().map(str::trim) {
+        Some("2" | "detail" | "verbose") => DETAIL,
+        Some("1" | "true" | "on" | "yes") => ON,
+        _ => OFF,
+    };
+    ENABLED.store(m, Ordering::Relaxed);
+    if m == DETAIL {
+        tracing::info!("drawprof: detailed CPU recording profiler enabled (LARP_DRAW_PROF=2, thread-local batched)");
+    } else if m == ON {
+        tracing::info!("drawprof: lightweight CPU recording profiler enabled (LARP_DRAW_PROF=1, thread-local batched)");
     }
-    on
+    m
 }
 
 #[derive(Clone, Copy)]
@@ -54,9 +62,39 @@ pub(crate) enum Bucket {
 }
 
 const COUNT: usize = 15;
+const FLUSH_EVERY: u32 = 256;
 
 static NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+struct Local {
+    ns: [Cell<u64>; COUNT],
+    calls: [Cell<u64>; COUNT],
+    pending: Cell<u32>,
+}
+
+thread_local! {
+    static LOCAL: Local = const {
+        Local {
+            ns: [const { Cell::new(0) }; COUNT],
+            calls: [const { Cell::new(0) }; COUNT],
+            pending: Cell::new(0),
+        }
+    };
+}
+
+#[cold]
+fn flush_local(l: &Local) {
+    l.pending.set(0);
+    for i in 0..COUNT {
+        let c = l.calls[i].replace(0);
+        if c != 0 {
+            let ns = l.ns[i].replace(0);
+            NS[i].fetch_add(ns, Ordering::Relaxed);
+            CALLS[i].fetch_add(c, Ordering::Relaxed);
+        }
+    }
+}
 
 pub(crate) struct Guard {
     bucket: usize,
@@ -68,15 +106,39 @@ impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(t0) = self.start {
             let dt = t0.elapsed().as_nanos() as u64;
-            NS[self.bucket].fetch_add(dt, Ordering::Relaxed);
-            CALLS[self.bucket].fetch_add(1, Ordering::Relaxed);
+            let b = self.bucket;
+            LOCAL.with(|l| {
+                l.ns[b].set(l.ns[b].get() + dt);
+                l.calls[b].set(l.calls[b].get() + 1);
+                let p = l.pending.get() + 1;
+                if p >= FLUSH_EVERY {
+                    flush_local(l);
+                } else {
+                    l.pending.set(p);
+                }
+            });
         }
     }
 }
 
 #[inline(always)]
 pub(crate) fn span(bucket: Bucket) -> Guard {
-    if enabled() {
+    if mode() >= ON {
+        Guard {
+            bucket: bucket as usize,
+            start: Some(Instant::now()),
+        }
+    } else {
+        Guard {
+            bucket: bucket as usize,
+            start: None,
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn span_detail(bucket: Bucket) -> Guard {
+    if mode() >= DETAIL {
         Guard {
             bucket: bucket as usize,
             start: Some(Instant::now()),
