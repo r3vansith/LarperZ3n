@@ -63,6 +63,48 @@ pub fn opt_fence_wait() -> bool {
     env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
 }
 
+/// `LARP_OPT_RECORD_PRIORITY` (default ON = 1 on Windows for 6c/12t Zen 3;
+/// set `0`/`off` to disable or `ab` to alternate per frame-rate log line):
+/// raises the title's list-recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`larpcity/larp#6004`, measured -6.1 ms/frame on 6-core Ryzen).
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[cfg(any(windows, test))]
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => 0,
+        Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+        _ => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
