@@ -2114,7 +2114,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed.
-        if dred_on() {
+        if dred_hw_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
@@ -3033,6 +3033,17 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_D3D12_DRED")
+            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+    })
+}
+
+/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
+/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
+/// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
+pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
 }
@@ -10255,11 +10266,14 @@ impl Host {
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
                 // Behind every copy the copy queue was sent so far, whichever
-                // thread queued it: the lists may read what any of them
-                // copies. (execute_own only presents textures: OceanDrive 58d4718b8b.)
-                if !own {
-                    self.behind_copies(queue);
-                }
+                // thread queued it: the lists may read what any of them copies,
+                // AND `pieces_send`/`small_send`/`heap_send` (which run even on
+                // `execute_own` submissions) tie copy-queue command allocators
+                // (`keep_copy`), retired upload/dst buffers (`retire`), and
+                // staging arenas to `this_submission`'s completion on `queue`.
+                // Skipping this wait on `own` lets a 0.05 ms Present finish and
+                // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
+                self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
@@ -10528,7 +10542,7 @@ impl Host {
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
         let mut text = String::new();
         let mut fault_va = None;
