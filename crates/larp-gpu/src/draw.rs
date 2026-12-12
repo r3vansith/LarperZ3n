@@ -787,6 +787,7 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    twins: Vec<(u32, View, View)>,
     viewed: Vec<(u32, ResourceType)>,
     kinds: Vec<Option<ResourceType>>,
 }
@@ -794,7 +795,7 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, twins, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -803,6 +804,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        twins.reuse();
         viewed.reuse();
         kinds.reuse();
     }
@@ -1103,6 +1105,9 @@ const OWN_SHIFT: u32 = 30;
 const OWED: u32 = 1 << 29;
 /// In an entry of [`Built::entries`]: where its [`Lasts`] is (two bits).
 const LASTS_SHIFT: u32 = 27;
+/// In an entry of [`Built::entries`]: its word names bytes by their place
+/// (`bytes_word_of`), O(1) bit mirror of `Built::bytes`.
+const BYTES: u32 = 1 << 26;
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
@@ -5305,15 +5310,17 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut twins = std::mem::take(&mut self.scratch.twins);
         let mut viewed = std::mem::take(&mut self.scratch.viewed);
         let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
+        let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.twins = twins;
         self.scratch.viewed = viewed;
         self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
@@ -5346,10 +5353,11 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected, viewed, kinds): (
+        (words, starts, selected, twins, viewed, kinds): (
             &mut Vec<u32>,
             &mut Vec<Placed>,
             &mut Vec<u32>,
+            &mut Vec<(u32, View, View)>,
             &mut Vec<(u32, ResourceType)>,
             &mut Vec<Option<ResourceType>>,
         ),
@@ -5457,11 +5465,10 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
-                Vec::new()
-            } else {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords)
-            };
+            twins.clear();
+            if !table_plan.half_dwords.is_empty() {
+                half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -5501,11 +5508,14 @@ impl State {
                 // slot as in the table's list.
                 if !twins.is_empty() {
                     kinds.clear();
-                    kinds.extend(
-                        twins
-                            .iter()
-                            .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
-                    );
+                    kinds.extend(twins.iter().map(|(k, ..)| {
+                        built
+                            .at
+                            .get(*k as usize)
+                            .and_then(|&pos| pos.checked_sub(1))
+                            .and_then(|i| built.entries.get(usize::from(i)))
+                            .map(|&e| entry_kind(e))
+                    }));
                     crate::halves::add(crate::halves::N::Fresh, 1);
                     for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
                         let Some(kind) = kind else {
@@ -5675,6 +5685,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
+            let _prof_build = crate::drawprof::span(crate::drawprof::Bucket::TablesBuild);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -5698,12 +5709,22 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            // Fast path: static transient layout at the same address with unchanged
+            // slot count reuses `built.before`'s SHAPE bits without re-walking title memory.
+            let (count, from_before) = if from_before
+                && u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() }) == built.count
+            {
+                built.entries.extend(built.before.iter().map(|&old| old & SHAPE));
+                (built.count, true)
+            } else {
+                let count = tablefill::entries(described, &mut built.entries)?;
+                let same = from_before
+                    && count == built.count
+                    && built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                (count, same)
+            };
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5747,11 +5768,12 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        built.entries[i] = (match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
-                        };
+                        }) & !BYTES
+                            | if was_bytes { BYTES } else { 0 };
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -5767,21 +5789,22 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
-                let entry = match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
+                let staged = record.and_then(crate::descriptor::staged_record_from_raw);
+                let (entry, is_bytes) = match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
-                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                        (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
                     }
-                    None => {
-                        self.list_entry_with_record(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?
-                    }
+                    None => (
+                        self.list_entry_with_record(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?,
+                        false,
+                    ),
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                built.entries[i] = walked(e, &entry) & !BYTES | if is_bytes { BYTES } else { 0 };
             }
             built.owe();
             if changed {
@@ -5803,6 +5826,11 @@ impl State {
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
         }
+        let _prof_stand = if stands {
+            Some(crate::drawprof::span(crate::drawprof::Bucket::TablesStand))
+        } else {
+            None
+        };
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
@@ -5812,7 +5840,7 @@ impl State {
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if *e & BYTES != 0 {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -6089,6 +6117,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let _prof_put = crate::drawprof::span(crate::drawprof::Bucket::TablesPut);
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
@@ -7334,8 +7363,8 @@ fn half_twins(
     live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],
-) -> Vec<(u32, View, View)> {
-    let mut twins = Vec::new();
+    twins: &mut Vec<(u32, View, View)>,
+) {
     for &dword in halves {
         let k = dword / 8;
         let handle = table + u64::from(k) * 32;
@@ -7356,7 +7385,6 @@ fn half_twins(
             twins.push((k, view, twin));
         }
     }
-    twins
 }
 
 /// The kind a list's entry is made readable as: its class in the table's

@@ -48,9 +48,12 @@ pub(crate) enum Bucket {
     BindMemory = 9,
     BindUserData = 10,
     BindRoots = 11,
+    TablesBuild = 12,
+    TablesStand = 13,
+    TablesPut = 14,
 }
 
-const COUNT: usize = 12;
+const COUNT: usize = 15;
 
 static NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
@@ -112,10 +115,16 @@ pub(crate) fn report(frames: f64) {
     let bind_userdata = ms[Bucket::BindUserData as usize];
     let bind_roots = ms[Bucket::BindRoots as usize];
     let bind_rem = (bind_other - bind_setup - bind_memory - bind_userdata - bind_roots).max(0.0);
+    let tbl_build = ms[Bucket::TablesBuild as usize];
+    let tbl_build_n = n[Bucket::TablesBuild as usize];
+    let tbl_stand = ms[Bucket::TablesStand as usize];
+    let tbl_stand_n = n[Bucket::TablesStand as usize];
+    let tbl_put = ms[Bucket::TablesPut as usize];
+    let tbl_put_n = n[Bucket::TablesPut as usize];
     tracing::info!(
         "drawprof (CPU-ms/frame summed across threads): rec_total={rec_total:.2} ms | \
          setters={:.2} ms ({:.0}/f) | \
-         draw_total={:.2} ms ({:.0}/f) [bind={:.2} ({:.0}/f) (tables={:.2}, other={bind_other:.2}: setup={bind_setup:.2}, mem={bind_memory:.2}, udata={bind_userdata:.2}, roots={bind_roots:.2}, rem={bind_rem:.2}), inputs={:.2}, d3d_draw={:.2} ({:.0}/f), other={draw_other:.2}] | \
+         draw_total={:.2} ms ({:.0}/f) [bind={:.2} ({:.0}/f) (tables={:.2} [build={tbl_build:.2} ({tbl_build_n:.0}/f), stand={tbl_stand:.2} ({tbl_stand_n:.0}/f), put={tbl_put:.2} ({tbl_put_n:.0}/f)], other={bind_other:.2}: setup={bind_setup:.2}, mem={bind_memory:.2}, udata={bind_userdata:.2}, roots={bind_roots:.2}, rem={bind_rem:.2}), inputs={:.2}, d3d_draw={:.2} ({:.0}/f), other={draw_other:.2}] | \
          close_reset={:.2} ms ({:.0}/f) | mutex_lock={:.2} ms ({:.0}/f)",
         ms[Bucket::Setters as usize],
         n[Bucket::Setters as usize],
