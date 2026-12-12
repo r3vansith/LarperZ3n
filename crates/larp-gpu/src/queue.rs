@@ -267,8 +267,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions are split into closed groups (`sendprep`) so the
+        // GPU starts executing earlier groups while later groups prepare.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -374,7 +375,7 @@ impl Ahead {
         };
         let (now, behind) = if lock(&queue(this).held).is_empty() { (self.head, Vec::new()) } else { (Vec::new(), self.head) };
         for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+            crate::host::sendprep::execute_detached(host, taken, order, self.to, [0; 2]);
         }
         let mut pushed = false;
         {
