@@ -10256,8 +10256,10 @@ impl Host {
                 ends.retain(|&end| end < lists.len());
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
+                // copies. (execute_own only presents textures: OceanDrive 58d4718b8b.)
+                if !own {
+                    self.behind_copies(queue);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);

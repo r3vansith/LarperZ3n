@@ -91,7 +91,13 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
@@ -1095,6 +1101,156 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
+/// sync slot). Split halves must keep identical access pairs and stay
+/// paired (Microsoft's D3D12 Enhanced Barriers spec, "Split Barriers"), so
+/// they are never merged, never used to cover another entry, and never
+/// dropped by subsumption.
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
+/// Expands the aggregate sync scopes to the scopes they supersede
+/// (Microsoft's D3D12 Enhanced Barriers spec, "Aggregate Synchronization
+/// Scopes"): `DRAW` supersedes `INDEX_INPUT`, `VERTEX_SHADING`,
+/// `PIXEL_SHADING`, `DEPTH_STENCIL` and `RENDER_TARGET`;
+/// `ALL_SHADING` supersedes `VERTEX_SHADING`, `PIXEL_SHADING` and
+/// `COMPUTE_SHADING`.
+///
+/// Adapted from OceanDrive `58d4718b8b`.
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+/// Whether sync scope `a` covers every stage of sync scope `b`, with
+/// aggregate scopes expanded on both sides ([`expand_sync`]). `ALL`
+/// covers everything.
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
+}
+
+/// Whether access mask `a` covers access mask `b` on one side of a
+/// barrier. `ACCESS_COMMON` covers any specific access, never `NO_ACCESS`.
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
+}
+
+/// The union of two access masks for a merged barrier, or `None` when
+/// either is `NO_ACCESS`. `COMMON` absorbs any specific access.
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+/// Whether the same-sync merge and aggregate-sync subsumption in
+/// [`dedup_globals`] run (default on; `LARP_BARRIER_MERGE=0` turns them off).
+fn barrier_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_BARRIER_MERGE").ok().as_deref().map(str::trim), Some("0")))
+}
+
+/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
+/// in place within a single call, collapsing to `[FULL]` when `FULL` is present.
+fn dedup_globals(kept: &mut Vec<Global>) {
+    dedup_globals_with(kept, barrier_merge_enabled());
+}
+
+fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+    if kept.len() <= 1 {
+        return;
+    }
+    if merge_enabled {
+        if kept.contains(&FULL) {
+            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
+            kept.clear();
+            kept.push(FULL);
+            kept.extend(splits);
+            return;
+        }
+        // 1. Merge entries with identical sync masks when neither uses
+        //    `NO_ACCESS` and the combined access pair satisfies `global_takes()`.
+        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+        for &g in kept.iter() {
+            if has_split(g) {
+                merged.push(g);
+                continue;
+            }
+            let mut combined = false;
+            for prev in &mut merged {
+                if has_split(*prev) {
+                    continue;
+                }
+                if prev.sync == g.sync
+                    && let (Some(a0), Some(a1)) =
+                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+                {
+                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                    if candidate.global_takes() {
+                        *prev = candidate;
+                        combined = true;
+                        break;
+                    }
+                }
+            }
+            if !combined {
+                merged.push(g);
+            }
+        }
+        // 2. Drop entries covered on both sync and both access slots by
+        //    another entry in the same call (exact duplicates keep the first).
+        kept.clear();
+        for (i, &g) in merged.iter().enumerate() {
+            let covered = !has_split(g)
+                && merged.iter().enumerate().any(|(j, &other)| {
+                    i != j
+                        && !(g == other && i < j)
+                        && !has_split(other)
+                        && sync_covers(other.sync[0], g.sync[0])
+                        && sync_covers(other.sync[1], g.sync[1])
+                        && access_covers(other.access[0], g.access[0])
+                        && access_covers(other.access[1], g.access[1])
+                });
+            if !covered {
+                kept.push(g);
+            }
+        }
+        return;
+    }
+    if kept.contains(&FULL) {
+        kept.clear();
+        kept.push(FULL);
+    } else {
+        let mut write = 0usize;
+        for r in 0..kept.len() {
+            let g = kept[r];
+            if kept[..write].iter().any(|prev| prev.subsumes(g)) {
+                continue;
+            }
+            let mut keep = 0usize;
+            for i in 0..write {
+                if !g.subsumes(kept[i]) {
+                    kept[keep] = kept[i];
+                    keep += 1;
+                }
+            }
+            kept[keep] = g;
+            write = keep + 1;
+        }
+        kept.truncate(write);
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1113,31 +1269,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.host_access();
         // Deduplicate identical global barriers (or collapse to `[FULL]` if any
         // entry is a full barrier) ÔÇö strictly equivalent per D3D12 spec.
-        // Deduplicate and subsume redundant global barriers (`larpcity/larp #1485`).
-        if read.kept.len() > 1 {
-            if read.kept.contains(&FULL) {
-                read.kept.clear();
-                read.kept.push(FULL);
-            } else {
-                let mut write = 0usize;
-                for r in 0..read.kept.len() {
-                    let g = read.kept[r];
-                    if read.kept[..write].iter().any(|prev| prev.subsumes(g)) {
-                        continue;
-                    }
-                    let mut keep = 0usize;
-                    for i in 0..write {
-                        if !g.subsumes(read.kept[i]) {
-                            read.kept[keep] = read.kept[i];
-                            keep += 1;
-                        }
-                    }
-                    read.kept[keep] = g;
-                    write = keep + 1;
-                }
-                read.kept.truncate(write);
-            }
-        }
+        // Deduplicate, same-sync merge, and subsume redundant global barriers
+        // (OceanDrive `58d4718b8b` + `larpcity/larp #1485`, kill-switch `LARP_BARRIER_MERGE=0`).
+        dedup_globals(&mut read.kept);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
