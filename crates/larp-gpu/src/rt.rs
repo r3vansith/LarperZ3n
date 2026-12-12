@@ -1253,9 +1253,53 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level in the title's structure memory whose first build has not been recorded
+    // yet: the dispatch is dropped until it has been, not bound to the empty one (`larp-amd 4.7`).
+    // Prevents cold-cache `0x887A0006` hangs on AMD when a raytrace shader runs before the first
+    // TLAS build lands. `LARP_DROP_UNBUILT_RT=0` restores binding the empty TLAS.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
+/// address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at < gpu + block.width)
+}
+
+/// Whether a dispatch that would run over structures nothing has built is dropped: a top level
+/// of the title's structure memory not built yet ([`structure`]), or a program walking the
+/// console's structures ([`walks_unbuilt`]). On unless `LARP_DROP_UNBUILT_RT` is `0` or `off`.
+fn drop_unbuilt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DROP_UNBUILT_RT")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
+fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
+        );
+    }
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1974,10 +2018,12 @@ pub(crate) fn walks_bound(hash: &str) {
 /// A program that reads title memory by address and traces no host structure is bound for a
 /// dispatch: one of the title's programs with a node test that is neither in the site table
 /// nor replaced, whose walks read title memory where nothing
-/// builds a structure. The first of each program is said once; diagnostics builds count the
-/// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+/// builds a structure. Returns `false` when dropped by [`drop_unbuilt`].
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -1996,6 +2042,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    run
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -3108,9 +3155,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
-    // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    // Each build's scratch (title GPU address or layer scratch offset), scratch bytes, and result bytes.
+    let mut build_memory: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
+    let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3193,6 +3240,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     continue;
                 }
             }
+            // (a range of a slab keeps its size; an update keeps the structure's)
+            let size = match &lease {
+                Some(l) => l.len,
+                None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
+                None => info.ResultDataMaxSizeInBytes,
+            };
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
@@ -3202,18 +3255,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => build_memory.push((Ok(at), need, size)),
                 None => {
-                    scratch_at.push(Err(scratch_len));
+                    build_memory.push((Err(scratch_len), need, size));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
             }
-            // (a range of a slab keeps its size; an update keeps the structure's)
-            let size = match &lease {
-                Some(l) => l.len,
-                None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
-                None => info.ResultDataMaxSizeInBytes,
-            };
+            collect_build_resource(&mut build_resources, &resource);
             l.keep(&resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
@@ -3390,18 +3438,39 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        // Whether any build's scratch is the title's (its resource is not
+        // known here, so an inter-build barrier then stays global).
+        let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+            desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            if batch.as_mut().is_some_and(|batch| {
+                batch.push(
+                    jobs[*k].top,
+                    desc.DestAccelerationStructureData,
+                    result_size,
+                    desc.ScratchAccelerationStructureData,
+                    scratch_size,
+                )
+            }) {
+                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+            }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Scoped to the built structures (and the layer's scratch, when ours):
+        // their writes are what later ray tracing and copies read.
+        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+        if let Some(p) = &post {
+            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        l4.ResourceBarrier(&after);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3412,6 +3481,73 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// Builds at one level can overlap while both results and scratch are
+/// disjoint. Updates in this path read their own destination. A TLAS can
+/// read any mapped BLAS, so changing levels ends the batch (`larp-amd 4.7`).
+#[derive(Default)]
+struct BuildBatch {
+    top: Option<bool>,
+    results: BTreeMap<u64, u64>,
+    scratch: BTreeMap<u64, u64>,
+}
+
+impl BuildBatch {
+    /// Adds a build and says whether a UAV barrier must precede it.
+    fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        let dest_end = dest.saturating_add(result_size.max(1));
+        let scratch_end = scratch.saturating_add(scratch_size.max(1));
+        let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
+            ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
+        };
+        let barrier = self.top.is_some_and(|old| old != top)
+            || overlaps(&self.results, dest, dest_end)
+            || overlaps(&self.scratch, scratch, scratch_end);
+        if barrier {
+            self.results.clear();
+            self.scratch.clear();
+        }
+        self.top = Some(top);
+        self.results.insert(dest, dest_end);
+        self.scratch.insert(scratch, scratch_end);
+        barrier
+    }
+}
+
+fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<*mut core::ffi::c_void> = Vec::new();
+    let mut barriers = Vec::new();
+    for resource in resources {
+        let ptr = resource.as_raw();
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            barriers.push(uav_barrier_for(resource));
+        }
+    }
+    barriers
+}
+
+fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let barriers = scoped_uav_barriers(resources);
+    if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
+}
+
+fn build_barriers(
+    resources: &[ID3D12Resource],
+    scratch: Option<&ID3D12Resource>,
+    title_scratch: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if title_scratch {
+        return vec![uav_barrier()];
+    }
+    uav_barriers_or_global(resources.iter().chain(scratch))
+}
+
+fn collect_build_resource(resources: &mut Vec<ID3D12Resource>, resource: &ID3D12Resource) {
+    if resources.iter().all(|r| r.as_raw() != resource.as_raw()) {
+        resources.push(resource.clone());
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -3445,13 +3581,7 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
+        // The caller's post-build barrier already transitioned `post.resource` to COPY_SOURCE.
         l.keep(&post.resource);
     }
     for (_, k, slot) in descs {
