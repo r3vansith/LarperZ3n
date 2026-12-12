@@ -7,7 +7,8 @@
 An AMD RDNA 4 & Zen 3-tuned fork of [`larpcity/larp`](https://github.com/larpcity/larp) focused on visual correctness, native Ray Reconstruction (`DLSS-D` / OpenRR) without DXGI vendor spoofing, GPU-aware frame pacing, and CPU/I/O efficiency on 6-core Ryzen systems.
 
 > **License:** GPL-3.0 (see [`LICENSE`](LICENSE)).  
-> **Redistribution policy:** This repository contains **source code only**. No proprietary vendor SDKs (DLSS, FSR, XeSS, Streamline) or game assets are bundled or redistributed here.
+> **Redistribution policy:** This repository contains **source code only**. No proprietary vendor SDKs (DLSS, FSR, XeSS, Streamline) or game assets are bundled or redistributed here.  
+> **Mirrors:** [GitHub (`r3vansith/LarperZ3n`)](https://github.com/r3vansith/LarperZ3n) · [git.gtahub.st (`r3vansith/LarperZ3n`)](https://git.gtahub.st/r3vansith/LarperZ3n)
 
 ---
 
