@@ -2597,6 +2597,8 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// Intra-queue Loom state (`crate::barriers::LoomState`).
+    pub(crate) loom: crate::barriers::LoomState,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7103,6 +7105,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                loom: crate::barriers::LoomState::default(),
             })
         }
     }
@@ -10986,6 +10989,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        crate::barriers::loom_work(self);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -11035,6 +11039,7 @@ impl HostList {
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        crate::barriers::loom_opened(self);
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -14153,6 +14158,7 @@ impl Meter {
             crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::barriers::loom_second(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
