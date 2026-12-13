@@ -65,6 +65,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/dot.rs"),
         include_str!("emit/lower/perm.rs"),
+        include_str!("emit/lower/w32_barrier.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
@@ -107,6 +108,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_NATIVE_WAVE64",
+    "LARP_SELECTIVE_SKIPS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_W32_BARRIER_OPT",
 ];
