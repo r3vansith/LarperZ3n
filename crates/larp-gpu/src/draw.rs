@@ -509,6 +509,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// `LARP_ENTRY_CACHE` (Atlas Loom C61): table entries walked, by record.
+    entry_cache: entrycache::EntryCache,
+    /// `LARP_RECORD_PACK` (Atlas C48): input buffer views last set on the host list.
+    ia: iacache::IaCache,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -845,9 +849,11 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.ia.forget();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.entry_cache.invalidate();
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -1948,6 +1954,10 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 #[cfg(feature = "diagnostics")]
 const SWEEP_PASSES: usize = 16;
 
+pub(crate) mod emptywork;
+pub(crate) mod entrycache;
+pub(crate) mod iacache;
+
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
 struct Picked<T = crate::shadow::Shadow> {
@@ -2739,6 +2749,8 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            entry_cache,
+            ia,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2813,6 +2825,8 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        entry_cache.invalidate();
+        ia.forget();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3354,6 +3368,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.ia.forget();
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
@@ -3627,11 +3642,10 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            // (`LARP_RECORD_PACK`: skip redundant IASetVertexBuffers on the same host list)
+            if count > 0 && (!iacache::on() || self.ia.vertex(list.id(), &views[..count])) {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -3650,8 +3664,10 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !iacache::on() || self.ia.index(list.id(), &view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -4660,6 +4676,9 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if emptywork::skip(emptywork::DISPATCH, x == 0 || y == 0 || z == 0) {
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
@@ -5555,6 +5574,9 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if emptywork::skip(emptywork::MESH, x == 0) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -6138,11 +6160,17 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
+            let cache = entrycache::on();
+            let mut stats = [0u64; 5];
+            if cache {
+                self.entry_cache.sync(list.id(), self.live.serial(), heap_key, now.moved);
+            }
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             for i in 0..built.entries.len() {
+                stats[0] += 1;
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
@@ -6175,6 +6203,7 @@ impl State {
                             built.bytes.push(slot);
                         }
                         carried += 1;
+                        stats[1] += 1;
                         continue;
                     }
                     // A single slot of the list's own with a view of the
@@ -6183,11 +6212,33 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
+                // (`LARP_ENTRY_CACHE`: the same record walked in this host list's context before)
+                let kind = ((e >> tablefill::CLASS_SHIFT) & 3) as u8;
+                if cache
+                    && kept.is_none()
+                    && let Some(rec) = record
+                    && let Some((entry, is_bytes)) = self.entry_cache.lookup(rec, kind, now, reads.has(k))
+                {
+                    stats[2] += 1;
+                    if is_bytes {
+                        built.bytes.push(slot);
+                    }
+                    if from_before && !entry.owed {
+                        built.found[k as usize / 64] |= 1 << (k % 64);
+                    }
+                    changed |= entry.word != built.words[k as usize];
+                    built.words[k as usize] = entry.word;
+                    built.at[k as usize] = i as u16 + 1;
+                    built.records[i] = record;
+                    built.entries[i] = walked(e, &entry) & !BYTES | if is_bytes { BYTES } else { 0 };
+                    continue;
+                }
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
                 let raw_constant = record.and_then(crate::descriptor::constant_from_raw);
                 let (entry, is_bytes) = if raw_constant.is_some() {
+                    stats[4] += 1;
                     (
                         self.list_entry_with_record(
                             list,
@@ -6208,32 +6259,45 @@ impl State {
                     let staged = record.and_then(crate::descriptor::staged_record_from_raw);
                     match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
                         Some(word) => {
+                            stats[3] += 1;
                             built.bytes.push(slot);
                             (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
                         }
-                        None => (
-                            self.list_entry_with_record(
-                                list,
-                                title(k),
-                                host,
-                                heap_key,
-                                staged_here,
-                                handle(k),
-                                staged,
-                                None,
-                                entry_kind(e),
-                                reads.has(k),
-                                kept,
-                            )?,
-                            false,
-                        ),
+                        None => {
+                            stats[4] += 1;
+                            (
+                                self.list_entry_with_record(
+                                    list,
+                                    title(k),
+                                    host,
+                                    heap_key,
+                                    staged_here,
+                                    handle(k),
+                                    staged,
+                                    None,
+                                    entry_kind(e),
+                                    reads.has(k),
+                                    kept,
+                                )?,
+                                false,
+                            )
+                        }
                     }
                 };
+                if cache
+                    && let Some(rec) = record
+                    && entrycache::EntryCache::may_keep(&entry, is_bytes)
+                {
+                    self.entry_cache.insert(rec, kind, &entry, is_bytes, now);
+                }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry) & !BYTES | if is_bytes { BYTES } else { 0 };
+            }
+            if cache {
+                entrycache::counted(stats);
             }
             built.owe();
             if changed {
@@ -7041,6 +7105,9 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if emptywork::skip(emptywork::DRAW, vertices == 0 || instances == 0) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7056,6 +7123,7 @@ impl State {
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
+            self.ia.forget();
             self.input_vertex = None;
         }
         if ran {
@@ -7340,6 +7408,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if emptywork::skip(emptywork::DRAW, indices == 0 || instances == 0) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7416,6 +7487,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if emptywork::skip(emptywork::INDIRECT, max == 0) {
+            return true;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
