@@ -2311,6 +2311,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
@@ -2328,6 +2329,68 @@ pub fn set_host_rdna4(on: bool) {
 thread_local! {
     /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] said.
     pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`host_uses_native_f16`] as given.
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses `LARP_HOST_NATIVE_F16` (adapted from upstream larp PR #3656, GPL-3.0-or-later):
+/// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
+/// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
+/// - unset or any other value -> `None` (automatic)
+pub fn parse_host_native_f16_env(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim();
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if s.eq_ignore_ascii_case("1")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Reads the `LARP_HOST_NATIVE_F16` environment override, if set.
+pub fn host_native_f16_override() -> Option<bool> {
+    parse_host_native_f16_env(std::env::var("LARP_HOST_NATIVE_F16").ok().as_deref())
+}
+
+/// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
+/// for the verified bit-exact add/sub/mul and conversion subset (auto-enabled on
+/// NVIDIA and AMD RDNA 4 when hardware reports `Native16BitShaderOpsSupported`).
+pub fn resolve_host_native_f16(
+    hw_supported: bool,
+    is_nvidia: bool,
+    is_rdna4: bool,
+    is_software: bool,
+    env_override: Option<bool>,
+) -> bool {
+    match env_override {
+        Some(false) => false,
+        Some(true) => !is_software && hw_supported,
+        None => !is_software && (is_nvidia || is_rdna4) && hw_supported,
+    }
+}
+
+/// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
+/// 16-bit floating-point add/sub/mul and conversions (`mad`/`mac`/`fma` stay on f32).
+pub fn set_host_uses_native_f16(enabled: bool) {
+    HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether lowering emits SM 6.2 native `half` (`f16`) operations.
+pub fn host_uses_native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(native) = TEST_HOST_NATIVE_F16.get() {
+        return native;
+    }
+    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
@@ -3873,6 +3936,11 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if host_uses_native_f16() && self.mode16 != Some(3) {
+            let (ha, hb) = (self.i32_to_half(a), self.i32_to_half(b));
+            let r = self.s.m.bin(c, Bin::Add, ha, hb);
+            return self.half_to_i32(r);
+        }
         let f32t = self.s.t.f32;
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
@@ -5654,7 +5722,55 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    fn i32_to_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let i16t = self.s.m.int(16);
+        let f16t = self.s.m.half();
+        let lo = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, lo, f16t)
+    }
+
+    fn half_to_i32(&mut self, h: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let i16t = self.s.m.int(16);
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
+    }
+
+    fn unary_f16(&mut self, op: u32, h: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && host_uses_native_f16() {
+            let c = self.cur;
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16) = (k(self, 13), k(self, 16));
+            let t = self.s.m.bin(c, Bin::LShr, x, k16);
+            let m = k(self, 0x8000);
+            let sign = self.s.m.bin(c, Bin::And, t, m);
+            let m = k(self, 0x7FFF_FFFF);
+            let a = self.s.m.bin(c, Bin::And, x, m);
+            let infinity = k(self, 0x7F80_0000);
+            self.s.flags |= flags::NATIVE_LOW_PRECISION;
+            let f16t = self.s.m.half();
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+            let r = self.half_to_i32(h);
+            // Hardware `fptrunc` canonicalizes NaNs; preserve sign and top
+            // quieted payload bits to match RDNA2 and the software path.
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+            return self.s.m.select(c, is_nan, nan, r);
+        }
         if !rtz {
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
@@ -12038,6 +12154,23 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// An f16 source as a native `half`, with its abs/neg modifiers.
+    fn half_f16_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let raw = self.half_src(inst, k)?;
+        let mut h = self.i32_to_half(raw);
+        if v.abs >> k & 1 != 0 {
+            h = self.unary_f16(6, h);
+        }
+        if v.neg >> k & 1 != 0 {
+            let neg_zero = self.s.m.f16(0x8000);
+            h = self.s.m.bin(self.cur, Bin::Sub, neg_zero, h);
+        }
+        Ok(h)
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -12180,9 +12313,34 @@ impl<'a> Lower<'a> {
             let h = l.f16_narrow(f);
             l.write_half(inst, h, guard)
         };
+        // Keep the f32 path whenever `v.omod != 0` so output-modifier scaling
+        // happens in f32 before final half narrowing.
+        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3) && v.omod == 0;
+        let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
+            if v.clamp {
+                h = l.unary_f16(7, h);
+            }
+            let r = l.half_to_i32(h);
+            l.write_half(inst, r, guard)
+        };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if native_f16
+            && matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
+            )
+        {
+            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
+            let r = match name {
+                "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                _ => self.s.m.bin(c, Bin::Mul, a, b),
+            };
+            return half_result(self, r);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12475,6 +12633,44 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        // Keep `v_pk_fma_f16` on the two-rounding f32 path; only bit-exact
+        // `add_f16` / `mul_f16` use native SM 6.2 `half`.
+        let native_f16 = float
+            && host_uses_native_f16()
+            && self.mode16 != Some(3)
+            && matches!(op, "add_f16" | "mul_f16");
+        if native_f16 {
+            let mut halves = Vec::new();
+            for high in [false, true] {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let raw = self.packed_src(inst, k, high, true)?;
+                    let mut h = self.i32_to_half(raw);
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let z = self.s.m.f16(0x8000);
+                        h = self.s.m.bin(c, Bin::Sub, z, h);
+                    }
+                    xs.push(h);
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    _ => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                };
+                if v.clamp {
+                    r = self.unary_f16(7, r);
+                }
+                halves.push(self.half_to_i32(r));
+            }
+            let k16 = self.s.m.i32(16);
+            let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+            let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("a packed result outside a VGPR");
+            };
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {

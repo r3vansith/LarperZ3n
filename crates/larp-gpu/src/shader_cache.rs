@@ -78,6 +78,7 @@ fn build() -> &'static [u8; 32] {
         // the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::host_uses_native_f16()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
             u8::from(larp_shader::emit::loop_exit()),

@@ -126,8 +126,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane_enabled, host_is_amd, host_is_rdna4, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna4,
+    bvh_fences_enabled, heap_first_lane_enabled, host_is_amd, host_is_rdna4,
+    host_native_f16_override, host_uses_native_f16, host_uses_wave32, parse_host_native_f16_env,
+    resolve_host_native_f16, set_host_amd, set_host_max_wave, set_host_rdna4,
+    set_host_uses_native_f16,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -1806,5 +1808,23 @@ mod no_live_quads_tests {
         assert_eq!(fast_fp_flags_for(true, parse_fast_fp_override(Some("0"))), 0);
         assert_eq!(fast_fp_flags_for(false, parse_fast_fp_override(Some("safe"))), FAST_FP_SAFE);
         assert_eq!(fast_fp_flags_for(false, parse_fast_fp_override(Some("off"))), 0);
+    }
+
+    #[test]
+    fn host_native_f16_resolution_matrix() {
+        use super::{parse_host_native_f16_env, resolve_host_native_f16};
+        assert_eq!(parse_host_native_f16_env(Some("0")), Some(false));
+        assert_eq!(parse_host_native_f16_env(Some("off")), Some(false));
+        assert_eq!(parse_host_native_f16_env(Some("1")), Some(true));
+        assert_eq!(parse_host_native_f16_env(Some("on")), Some(true));
+        assert_eq!(parse_host_native_f16_env(None), None);
+        // Auto: NVIDIA and AMD RDNA 4 enable when hw supports it; older AMD and WARP stay off.
+        assert!(resolve_host_native_f16(true, true, false, false, None));
+        assert!(resolve_host_native_f16(true, false, true, false, None));
+        assert!(!resolve_host_native_f16(true, false, false, false, None));
+        assert!(!resolve_host_native_f16(true, false, true, true, None));
+        assert!(!resolve_host_native_f16(false, false, true, false, None));
+        assert!(!resolve_host_native_f16(true, false, true, false, Some(false)));
+        assert!(resolve_host_native_f16(true, false, false, false, Some(true)));
     }
 }
