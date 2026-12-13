@@ -169,7 +169,7 @@ pub(crate) fn enabled() -> bool {
 /// The source upload and scratch output must live until the mip send finishes.
 #[derive(Clone)]
 pub(crate) struct Prepared {
-    pub raw: ID3D12Resource,
+    pub raw: Arc<crate::host::uploadpool::PooledUpload>,
     pub raw_at: u64,
     pub output: ID3D12Resource,
     output_at: u64,
@@ -274,7 +274,7 @@ unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &
         list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(
             1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+            prepared.raw.resource().GetGPUVirtualAddress() + prepared.raw_at,
         );
         list.SetComputeRootUnorderedAccessView(
             2,
@@ -653,7 +653,7 @@ mod tests {
                 std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr.cast::<u8>(), tiled.len());
                 raw.Unmap(0, None);
                 let prepared = Prepared {
-                    raw,
+                    raw: crate::host::uploadpool::PooledUpload::unpooled(raw),
                     raw_at: 0,
                     output,
                     output_at,

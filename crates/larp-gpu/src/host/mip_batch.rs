@@ -163,7 +163,7 @@ pub(super) fn record<'a>(list: &ID3D12GraphicsCommandList, ops: &'a [Op]) -> Vec
                     Op::Upload { buffer, copies, .. } => {
                         for &(sub, footprint) in copies {
                             let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(buffer),
+                                pResource: std::mem::transmute_copy(buffer.resource()),
                                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                                     PlacedFootprint: footprint,

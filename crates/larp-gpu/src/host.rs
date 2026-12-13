@@ -35,6 +35,8 @@ mod mip_batch;
 pub(crate) mod preludes;
 /// `LARP_PRESENT_FAST` (#1448): present's own list sent via the short path.
 mod presentfast;
+/// `LARP_UPLOAD_POOL` (Atlas v1.9 C54/C60): pooled 64 KiB–32 MiB mapped upload buffers.
+pub(crate) mod uploadpool;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -241,6 +243,9 @@ pub(crate) struct CopyUp {
     pub(crate) class: CopyClass,
     pub(crate) to: ID3D12Resource,
     pub(crate) from: ID3D12Resource,
+    /// Optional pooled upload owner (`LARP_UPLOAD_POOL`), returned to the pool
+    /// once the copy's retirement drops after GPU completion.
+    pub(crate) upload: Option<std::sync::Arc<uploadpool::PooledUpload>>,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
@@ -4011,7 +4016,9 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// Uploads from `LARP_UPLOAD_POOL`, returned to the pool on reset.
+    pooled: Vec<std::sync::Arc<uploadpool::PooledUpload>>,
+    /// The bytes of `uploads` and `pooled` (counted in [`ALIVE`] while held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -4091,6 +4098,13 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    fn hold_pooled(&mut self, upload: std::sync::Arc<uploadpool::PooledUpload>) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(upload.bytes(), Ordering::Relaxed);
+        self.upload_bytes += upload.bytes();
+        self.pooled.push(upload);
+    }
 }
 
 impl Deferred {
@@ -4101,6 +4115,7 @@ impl Deferred {
         let Deferred {
             copies,
             uploads,
+            pooled,
             upload_bytes,
             kept,
             kept_ids,
@@ -4125,10 +4140,11 @@ impl Deferred {
             fed_reads,
             ends_at_write,
         } = self;
-        ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((uploads.len() + pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
         uploads.reuse();
+        pooled.reuse();
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
@@ -4259,7 +4275,10 @@ impl Drop for SentObjects {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        for upload in &self.pooled {
+            upload.let_go_at_drop();
+        }
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -7398,6 +7417,7 @@ impl Host {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
+                    upload: None,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
@@ -7745,6 +7765,9 @@ impl Host {
             for c in copies {
                 retire(c.from);
                 retire(c.to);
+                if let Some(u) = c.upload {
+                    retire(u);
+                }
             }
         }
     }
@@ -7886,10 +7909,9 @@ impl Host {
             }
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
+        let once = uploadpool::once_each(drained.uploads.into_iter().filter_map(|u| u.buffer()));
+        if !once.is_empty() {
+            retire(once);
         }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
@@ -7975,13 +7997,9 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         // Deduplicate shared arena buffers so each arena is retired once per submission.
-        let mut retired_bufs: Vec<usize> = Vec::with_capacity(buffers.len());
-        for buffer in buffers {
-            let key = buffer.as_raw() as usize;
-            if !retired_bufs.contains(&key) {
-                retired_bufs.push(key);
-                retire(buffer);
-            }
+        let once = uploadpool::once_each(buffers);
+        if !once.is_empty() {
+            retire(once);
         }
         let mut retired_gpu: Vec<usize> = Vec::with_capacity(gpu_holds.len());
         for hold in gpu_holds {
@@ -8044,7 +8062,7 @@ impl Host {
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                         };
                         let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(&u.buffer),
+                            pResource: std::mem::transmute_copy(u.buffer.resource()),
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                         };
@@ -12020,6 +12038,13 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if uploadpool::on() {
+            let upload = uploadpool::PooledUpload::take(host, size, "")?;
+            name(upload.resource(), || format!("list upload {:#x}", upload.bytes()));
+            let taken = (upload.resource().clone(), upload.data());
+            self.deferred().hold_pooled(upload);
+            return Some(taken);
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
@@ -14189,6 +14214,7 @@ impl Meter {
             crate::draw::entrycache::report(frames);
             crate::draw::emptywork::report(frames);
             crate::pipeline::rootsigs::report();
+            uploadpool::second();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
