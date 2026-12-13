@@ -863,7 +863,53 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// Every read of the handle's open change has been asked for
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
+/// Queue eager off-submit host texture creation on a single bounded worker
+/// (`larp-mips-early`) ahead of `Host::mips_send` (`larpcity/larp#2694`),
+/// avoiding submit-thread stalls without multi-thread D3D12MA lock contention.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() {
+        return;
+    }
+    static EARLY: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Arc<Hosted>>>> =
+        std::sync::OnceLock::new();
+    let tx = EARLY.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(256);
+        std::thread::Builder::new()
+            .name("larp-mips-early".into())
+            .spawn(move || {
+                while let Ok(h) = rx.recv() {
+                    if h.made().is_none() && !h.unmade() {
+                        let _ = h.texture(crate::texevents::Maker::Drain);
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.try_send(hosted.clone());
+    }
+}
+
 pub fn issued(handle: u64) {
+    // When a validated change has no pending storage reads (e.g. a mip-level
+    // drop that only copies kept levels on the GPU), queue eager off-submit
+    // host texture creation ahead of `Op::Copy` (`larpcity/larp#2694`).
+    let precreate = with_mips(|m| {
+        if mip_record(m, handle).is_err() {
+            return None;
+        }
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found {
+            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(hosted) = precreate {
+        made_ahead(&hosted);
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
