@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -608,6 +608,10 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        // The adapter does not change for the process: ask DXGI once, not
+        // once per pipeline.
+        static IS_AMD: OnceLock<bool> = OnceLock::new();
+        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -616,12 +620,24 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        // On AMD, place every stage's user-data root constants ahead of all
+        // root views so hot per-draw constants stay in the first user-data
+        // SGPRs instead of spilling behind another stage's descriptors (#5401).
+        let user_data = if constants_first(is_amd) {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: None,
+                user_data: user_data[k],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -632,19 +648,9 @@ impl HostPipeline {
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                params.push(user_data_param(dwords, visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -716,7 +722,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -743,7 +749,16 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        if is_amd {
+            note_root_cost(&params);
+        }
+        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
+        let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        } else {
+            denied_stages(&visible)
+        };
+        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1243,11 +1258,154 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// Root-descriptor flags for a non-tabled root parameter (#5497):
+/// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
+///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` so drivers (`amdxc64`) can cache
+///   metadata loads in scalar cache without volatile coherence overhead.
+/// - Title root CBVs, `SLOT_MEMORY`, title/RTAS root SRVs, and all UAVs stay
+///   `DATA_VOLATILE`.
+fn root_descriptor_flags(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    match kind {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+            if matches!(
+                slot,
+                larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
+            ) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
+        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+    }
+}
+
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Pushes one user-data root constants parameter per stage of `stages`
+/// (`(dwords, visibility)`, none where `dwords == 0`) onto `params`, before
+/// any root view, and returns each stage's `(root index, dwords)`.
+pub(crate) fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let at = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (at, dwords)
+            })
+        })
+        .collect()
+}
+
+/// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
+/// any stage's root views (`LARP_ROOT_CONSTANTS_FIRST=0` disables for A/B).
+fn constants_first(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
+}
+
+/// On AMD (`is_amd()`), set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`
+/// for graphics stages absent from the pipeline (`LARP_ROOT_DENY_UNUSED=0` disables for A/B).
+fn deny_unused_stages(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
+}
+
+const ROOT_DWORD_BUDGET: u32 = 13;
+
+/// `(total_dwords, max_stage_dwords)` across `params` using D3D12 root cost
+/// rules (constants = `Num32BitValues`, descriptor table = 1, root view = 2).
+pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut all = 0u32;
+    let mut vs = 0u32;
+    let mut ms = 0u32;
+    let mut ps = 0u32;
+    for p in params {
+        // SAFETY: `ParameterType` selects the active union field.
+        let cost = unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            }
+        };
+        total += cost;
+        match p.ShaderVisibility {
+            D3D12_SHADER_VISIBILITY_ALL => all += cost,
+            D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
+            D3D12_SHADER_VISIBILITY_MESH => ms += cost,
+            D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
+            _ => {}
+        }
+    }
+    let most = all + vs.max(ms).max(ps);
+    (total, most)
+}
+
+fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PIPELINES: AtomicU64 = AtomicU64::new(0);
+    static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+    let n = PIPELINES.fetch_add(1, Ordering::Relaxed) + 1;
+    let (total, most) = root_cost(params);
+    if most > ROOT_DWORD_BUDGET {
+        let over = OVER_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
+        if over.is_power_of_two() {
+            tracing::debug!(
+                total_dwords = total,
+                max_stage_dwords = most,
+                budget = ROOT_DWORD_BUDGET,
+                over_budget = over,
+                pipelines = n,
+                "amd root signature exceeds 13-dword user-data budget"
+            );
+        }
+    }
+}
+
+/// The stages a graphics root signature denies root access to: hull, domain,
+/// amplification, plus any of vertex, mesh, and pixel absent from `visible`.
+/// Geometry access is kept because `rect_list_gs` may be attached later.
+pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    for (stage, flag) in [
+        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
+    ] {
+        if !visible.contains(&stage) {
+            deny |= flag;
+        }
+    }
+    deny
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -1264,7 +1422,8 @@ fn root_signature(
                 pStaticSamplers: samplers.as_ptr(),
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | deny,
             },
         },
     };
@@ -1287,5 +1446,113 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod root_sig_tests {
+    use super::*;
+
+    #[test]
+    fn amd_root_optimizations_stay_off_for_non_amd() {
+        assert!(!constants_first(false));
+        assert!(!deny_unused_stages(false));
+    }
+
+    #[test]
+    fn denied_stages_deny_absent_graphics_stages_and_keep_geometry() {
+        let always_denied = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+
+        let vs_ps = denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL]);
+        assert_eq!(
+            vs_ps,
+            always_denied | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS
+        );
+        assert_eq!(vs_ps & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+
+        let ms_ps = denied_stages(&[D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL]);
+        assert_eq!(
+            ms_ps,
+            always_denied | D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+        );
+    }
+
+    #[test]
+    fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes() {
+        for slot in [larp_shader::emit::SLOT_STRIDES, larp_shader::emit::SLOT_SHIFTS] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+            );
+        }
+        for slot in [0u8, 1, 7, 15] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            );
+        }
+        for slot in [
+            0u8,
+            3,
+            larp_shader::emit::SLOT_MEMORY,
+            larp_shader::emit::sites::SLOT_RTAS,
+        ] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            );
+        }
+        for slot in [
+            0u8,
+            larp_shader::emit::SLOT_STRIDES,
+            larp_shader::emit::SLOT_SHIFTS,
+            larp_shader::emit::SLOT_FAULTS,
+            larp_shader::emit::sites::SLOT_RT_COUNTS,
+            crate::rt::SLOT_POOL,
+        ] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            );
+        }
+
+        let params = [
+            (D3D12_ROOT_PARAMETER_TYPE_CBV, 0u8),
+            (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_STRIDES),
+            (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_SHIFTS),
+            (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_MEMORY),
+            (D3D12_ROOT_PARAMETER_TYPE_SRV, 1u8),
+            (D3D12_ROOT_PARAMETER_TYPE_UAV, larp_shader::emit::SLOT_FAULTS),
+        ]
+        .map(|(kind, slot)| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(slot),
+                    RegisterSpace: 1,
+                    Flags: root_descriptor_flags(kind, slot),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        let mut err = None;
+        // SAFETY: valid versioned root signature description on stack.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
+        assert!(res.is_ok(), "root signature serialization failed: {res:?}");
+        assert!(blob.is_some());
     }
 }
