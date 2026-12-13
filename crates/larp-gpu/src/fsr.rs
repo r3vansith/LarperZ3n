@@ -497,6 +497,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             &crate::dlssfg::Dispatched {
                 depth: named[1],
                 vectors: named[2],
+                depth_state: title.resources[1].state,
+                vectors_state: title.resources[2].state,
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,

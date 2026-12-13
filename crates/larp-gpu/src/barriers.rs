@@ -120,7 +120,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -223,11 +223,64 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Whether `LARP_KEEP_SRV_LAYOUT=1` is enabled (opt-in, default off).
+/// When on, `LAYOUT_SHADER_RESOURCE` is preserved instead of widened to
+/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`, keeping DCC/HTILE intact on
+/// RDNA while in-list layer copies bracket explicitly via [`bracket_in_list`].
+pub(crate) fn keep_srv_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_SRV_LAYOUT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("barriers: preserving LAYOUT_SHADER_RESOURCE for DCC/HTILE (LARP_KEEP_SRV_LAYOUT=1)");
+        }
+        on
+    })
+}
+
+/// Whether `layout` is a read-only (or common) host layout, used when checking
+/// if a texture's last submitted layout already reflects a read state
+/// (ported from `larpcity/larp` #5502 / `VictoryX-dev/Revive` #110, GPL-3.0-or-later).
+pub(crate) fn is_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | 18
+            | LAYOUT_DIRECT_GENERIC_READ
+            | 21
+            | 22
+            | 24
+            | 25
+            | 27
+            | 28
+    )
+}
+
 /// One side of a title texture entry on the host: the layout, access and
-/// sync of the title's `(layout, access, sync)` (the module's notes say why
-/// each). `depth_unordered`: the texture is a depth texture the title also
-/// asks unordered access for.
+/// sync of the title's `(layout, access, sync)`. By default
+/// `LAYOUT_SHADER_RESOURCE` widens to `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`;
+/// when `LARP_KEEP_SRV_LAYOUT=1` is set, the title's exact layout is kept
+/// (preserving GPU DCC/HTILE compression) and in-list layer copy readers
+/// bracket explicitly via [`bracket_in_list`] (`larpcity/larp` #5502).
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, keep_srv_layout())
+}
+
+fn side_with(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    keep_srv: bool,
+) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -240,7 +293,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep_srv => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
@@ -352,6 +405,34 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// The texture barriers that bracket an in-list layer read/copy on `texture`
+/// inside a title command list `list` (`dlssfg::dispatched` or `texture::alias`)
+/// when `LARP_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`
+/// (`larpcity/larp` #5502, GPL-3.0-or-later).
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    fallback_layout: u32,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    if !keep_srv_layout() || texture.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for (sub, layout) in list.layouts_for_read_copy(texture, fallback_layout) {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
 /// Diagnostics (the pass recorder's and the capture's copies inside a
 /// title list): the two barriers around a copy out of the first
 /// subresource of title texture `texture` where a command of the title's
@@ -370,6 +451,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        0x40 | 0x80 | 0xc0 | 0xe0 if keep_srv_layout() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -1436,8 +1518,10 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
-        6 => SHADER | 0x800,
+        // SHADER_RESOURCE widens to GENERIC_READ + COPY_SOURCE by default;
+        // with LARP_KEEP_SRV_LAYOUT=1 it keeps DCC/HTILE intact and brackets
+        // layer copies explicitly via `bracket` / `bracket_in_list`.
+        6 => if keep_srv_layout() { SHADER } else { SHADER | 0x800 },
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
@@ -1450,7 +1534,7 @@ fn layout_holds(layout: u32) -> u32 {
         18 => SHADER | 0x400 | 0x800 | 0x8,
         19 => SHADER | 0x800 | 0x20 | 0x2000,
         20 => 0x8,
-        21 => SHADER,
+        21 => if keep_srv_layout() { SHADER } else { SHADER | 0x800 },
         22 => 0x800,
         23 => 0x400,
         _ => 0,
@@ -1879,6 +1963,55 @@ mod tests {
             LAYOUT_UNDEFINED,
         ] {
             assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
+        }
+    }
+
+    #[test]
+    fn shader_resource_layout_preserves_dcc_and_read_layout_classification() {
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING),
+        );
+        assert_eq!(
+            side_with(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+        );
+        assert_eq!(
+            side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+        );
+        for l in [
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_GENERIC_READ,
+            21,
+            22,
+            24,
+            25,
+            27,
+            28,
+        ] {
+            assert!(is_read_layout(l), "expected layout {l} to be a read layout");
+        }
+        for l in [
+            LAYOUT_UNDEFINED,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_RESOLVE_DEST,
+            20,
+            23,
+        ] {
+            assert!(!is_read_layout(l), "expected layout {l} not to be a read layout");
         }
     }
 }
