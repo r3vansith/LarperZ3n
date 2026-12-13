@@ -201,22 +201,33 @@ pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    let keep_ecoqos = std::env::var("LARP_ECOQOS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    let control_mask = if keep_ecoqos {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    } else {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: control_mask,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
     unsafe {
-        SetProcessInformation(
+        let ok = SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
         );
+        if !keep_ecoqos && ok != 0 {
+            tracing::info!("power throttling: opted out of Windows EcoQoS (LARP_ECOQOS=1 restores default)");
+        }
         timeBeginPeriod(1);
     }
 }
