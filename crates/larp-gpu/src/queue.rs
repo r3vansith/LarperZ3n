@@ -60,6 +60,25 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so `release_held()` and
+/// `release_held_at_present()` skip the `WAITING` mutex when no queue holds work.
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Adds `queue` to [`WAITING`] if absent and keeps [`WAITING_LEN`] in sync.
+fn waiting_push(queue: usize) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&queue) {
+        waiting.push(queue);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
+
+/// Removes `queue` from [`WAITING`] and keeps [`WAITING_LEN`] in sync.
+fn waiting_remove(queue: usize) {
+    let mut waiting = lock(&WAITING);
+    waiting.retain(|&w| w != queue);
+    WAITING_LEN.store(waiting.len(), Ordering::Release);
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -153,6 +172,9 @@ fn watch_values() {
             }
         }
         std::thread::sleep(VALUE_WATCH);
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            continue;
+        }
         // Without a wait for a lock a looker holds: it looks itself.
         let met = WAITING.try_lock().is_ok_and(|waiting| {
             waiting.iter().any(|&q| {
@@ -307,10 +329,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_push(this as usize);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -391,10 +410,7 @@ impl Ahead {
             }
         }
         if pushed {
-            let mut waiting = lock(&WAITING);
-            if !waiting.contains(&(this as usize)) {
-                waiting.push(this as usize);
-            }
+            waiting_push(this as usize);
         }
         release_held(false, Releaser::Queue);
     }
@@ -544,7 +560,7 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                waiting_remove(q);
             }
         }
         if !moved {
@@ -561,7 +577,7 @@ fn drain_held(all: bool) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -598,7 +614,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -763,6 +779,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -956,12 +973,7 @@ fn wait_now(this: This, fence: This, value: u64) {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            waiting_push(this as usize);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
