@@ -107,6 +107,9 @@ pub(crate) struct ListState {
     has_pending: AtomicBool,
     /// A graphics-side wait is owed before the next work that is not a dispatch.
     has_deferred_gfx: AtomicBool,
+    /// Cached `D3D12_COMMAND_LIST_TYPE_COMPUTE` (0 = unknown, 1 = direct, 2 = compute)
+    /// to avoid calling `ID3D12GraphicsCommandList::GetType` ~4,500x/frame on CPU.
+    list_kind: AtomicU8,
 }
 
 /// Title barrier entries buffered on a host list until its next command.
@@ -267,9 +270,17 @@ fn flush_dispatch_slow(list: &HostList) {
         if n > 0 {
             count(C_SYNC_AFTER, u64::from(n));
             // A compute list has no graphics stages: no graphics-side wait is owed there.
-            // SAFETY: an open list of ours.
-            let compute_list = unsafe { list.list.GetType() }
-                == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let compute_list = match s.list_kind.load(Relaxed) {
+                1 => false,
+                2 => true,
+                _ => {
+                    // SAFETY: an open list of ours.
+                    let is_compute = unsafe { list.list.GetType() }
+                        == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+                    s.list_kind.store(if is_compute { 2 } else { 1 }, Relaxed);
+                    is_compute
+                }
+            };
             if !compute_list {
                 pb.owed = Some(match (pb.owed, deferred) {
                     (Some(ACCESS_COMMON), _) | (_, None) => ACCESS_COMMON,
