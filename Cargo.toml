@@ -43,6 +43,8 @@ fast-bcpack = "=0.2.0"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Global allocator for `larp` binary (MIT; Microsoft mimalloc v3, per-thread lock-free heaps).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -28,6 +28,34 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// Process global allocator: mimalloc v3 (per-thread heaps avoid Windows
+/// system heap lock contention across recording, GPU prep, and streaming threads).
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// mimalloc v3 tuning (from vodka-rdna / DarlingLucia `03ad2d8`):
+/// `mi_option_purge_delay` = 15 (200 ms instead of 1000 ms),
+/// `mi_option_page_commit_on_demand` = 40 (commit on demand).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(all(windows, not(feature = "diagnostics")))]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+unsafe extern "C" {
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn tune_allocator() {
+    // SAFETY: valid mimalloc v3 `mi_option_e` enum IDs (`mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49).
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",
@@ -184,6 +212,8 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    tune_allocator();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

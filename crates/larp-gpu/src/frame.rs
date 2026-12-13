@@ -284,3 +284,15 @@ pub(crate) extern "system" fn statistics(
     }
     S_OK
 }
+
+/// Last 1-second mean draws per frame, published by the host frame meter for
+/// `LARP_SUBRENDER_LPT_MIN_DRAWS`.
+static DRAWS_PER_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn set_draws_per_frame(draws: u32) {
+    DRAWS_PER_FRAME.store(draws, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn draws_per_frame() -> u32 {
+    DRAWS_PER_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+}

@@ -14184,6 +14184,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::barriers::loom_second(frames);
+            crate::frame::set_draws_per_frame(draws.round() as u32);
             preludes::report(frames);
             crate::draw::entrycache::report(frames);
             crate::draw::emptywork::report(frames);
