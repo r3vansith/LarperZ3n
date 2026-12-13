@@ -2426,7 +2426,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 256;
 
 /// Bit flags for `HostList::used_mask`: tracks which optional per-list
 /// mutex-guarded containers were actually written since the last `clear()`,
@@ -7049,7 +7049,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12279,8 +12279,10 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        // Shift past alignment bits, then take the top 8 bits of a 64-bit Fibonacci hash
+        // so all 256 slots are uniformly populated.
+        let slot = (((copy >> 6) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        let lately = &self.held_lately[slot];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
