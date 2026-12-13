@@ -874,7 +874,7 @@ mod tests {
             larp_shader::emit::set_host_max_wave(64);
         }
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
-        let (stored, _) = ListedShaders::new(&bytes);
+        let stored = ListedShaders::new(&bytes);
         let [mut programs, mut kills, mut went_on, mut differ, mut failed, mut left_failed] = [0usize; 6];
         let [mut on_bytes, mut left_bytes] = [0usize; 2];
         let mut why: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -888,7 +888,7 @@ mod tests {
             match translate_going_on_past_kills(container) {
                 Ok(on) => {
                     let [quads, all] = live_quads_lowered();
-                    assert_eq!(quads, 0, "{short:016x}: a kill still asks its quad");
+                    assert_eq!(quads, 0, "{short}: a kill still asks its quad");
                     went_on += all as usize;
                     match translate_leaving_at_kills(container) {
                         Ok(left) => {
