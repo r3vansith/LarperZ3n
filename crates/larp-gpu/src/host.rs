@@ -2181,6 +2181,8 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Switch off D3D12 background shader recompilation threads (`LARP_D3D12_BACKGROUND=1` leaves them on).
+        crate::background::at_device(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2585,6 +2587,9 @@ pub(crate) struct HostList {
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
+    /// Its draws, dispatches and drops since it was last closed, added into
+    /// the frame line's totals at [`HostList::close`] (and when dropped).
+    pub(crate) draw_counts: crate::draw::ListDrawCounts,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
@@ -7100,6 +7105,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
+                draw_counts: crate::draw::ListDrawCounts::new(),
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -11013,6 +11019,8 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // On the thread that recorded it: its counts into the frame line's totals (#6453).
+        self.draw_counts.flush();
         self.closed_side(LEASE_LIST);
     }
 
