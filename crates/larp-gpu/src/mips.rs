@@ -575,7 +575,8 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
         return;
     }
 
-    static HELPERS: OnceLock<Vec<std::sync::mpsc::SyncSender<Vec<Arc<Hosted>>>>> = OnceLock::new();
+    static HELPERS: std::sync::OnceLock<Vec<std::sync::mpsc::SyncSender<Vec<Arc<Hosted>>>>> =
+        std::sync::OnceLock::new();
     let helpers = HELPERS.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         (0..burst_workers(cpus))
