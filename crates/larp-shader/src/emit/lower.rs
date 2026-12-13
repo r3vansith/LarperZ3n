@@ -2307,12 +2307,18 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
 /// without affecting NVIDIA GPUs.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator whether the host GPU is an AMD RDNA 4 (RX 9000) card.
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -2322,12 +2328,17 @@ thread_local! {
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
-pub(super) fn host_is_amd() -> bool {
+pub fn host_is_amd() -> bool {
     #[cfg(test)]
     if let Some(amd) = TEST_HOST_AMD.get() {
         return amd;
     }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether [`set_host_rdna4`] said the host GPU is an AMD RDNA 4 (RX 9000) card.
+pub fn host_is_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD

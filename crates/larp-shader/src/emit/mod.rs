@@ -125,7 +125,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, heap_first_lane_enabled, host_uses_wave32, set_host_amd, set_host_max_wave};
+pub use lower::{
+    bvh_fences_enabled, heap_first_lane_enabled, host_is_amd, host_is_rdna4, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_rdna4,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -714,6 +717,35 @@ pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, Sha
     lower::with_kills_going_on(|| translate_structured(&c, &native, &p))
 }
 
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4
+/// card (RX 9000 discrete): Navi 48 (`0x7550`–`0x755F`) and Navi 44 (`0x7590`–`0x759F`,
+/// RX 9060 XT / 9060).
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
+}
+
+/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows
+/// drivers (`amdxc64.dll`) unless killed lanes exit immediately
+/// (`without_live_quads`): `larp` #353, `larp-amd` #119/#476/#479/#493/#526,
+/// and RX 9000 reports (`vodka-rdna` `e48536bc`).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Whether pixel program `hash` may use `kills_go_on` (`with_kills_going_on`)
+/// under `asked` and `amd_windows` (`live_quads_host()`). Explicit hash lists
+/// still override, while `all` excludes [`AMD_UNSAFE_KILLS_GO_ON`] on AMD Windows.
+fn kills_go_on_allowed(asked: &NoLiveQuads, amd_windows: bool, hash: u64) -> bool {
+    asked.takes(false, hash)
+        && !(amd_windows
+            && !matches!(asked, NoLiveQuads::Named(_))
+            && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok())
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
@@ -724,7 +756,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if kills_go_on().takes(false, by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let hash = by_hash::hash(c);
+    if kills_go_on_allowed(kills_go_on(), live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
         // Every lane goes on past the kills; a program that does not translate so leaves at
         // them, as one that does not translate in the first form does.
         return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
@@ -1693,5 +1726,24 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+
+    #[test]
+    fn amd_unsafe_kills_go_on_exclusions_and_rdna4_detection() {
+        use super::{AMD_UNSAFE_KILLS_GO_ON, kills_go_on_allowed, rdna4_device};
+        const SAFE: u64 = 0x1111_2222_3333_4444;
+        let all = read_kills_go_on(Some("all"));
+        assert!(kills_go_on_allowed(&all, true, SAFE));
+        for &h in &AMD_UNSAFE_KILLS_GO_ON {
+            assert!(!kills_go_on_allowed(&all, true, h), "AMD must exclude {h:016x} under all");
+            assert!(kills_go_on_allowed(&all, false, h), "non-AMD keeps {h:016x}");
+        }
+        let named = read_kills_go_on(Some("c10e7d95d8266d2a"));
+        assert!(kills_go_on_allowed(&named, true, 0xc10e_7d95_d826_6d2a));
+
+        assert!(rdna4_device(0x7550)); // Navi 48 (RX 9070 XT)
+        assert!(rdna4_device(0x7590)); // Navi 44 (RX 9060 XT)
+        assert!(!rdna4_device(0x744C)); // Navi 31 (RX 7900 XTX)
+        assert!(!rdna4_device(0x73BF)); // Navi 21 (RX 6900 XT)
     }
 }
