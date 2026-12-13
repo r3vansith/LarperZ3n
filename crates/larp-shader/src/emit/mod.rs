@@ -238,12 +238,53 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+/// Pass bit in [`shader_opt`] enabling LLVM/DXIL Fast-FP flags and non-strict `FMad`
+/// contraction (bit 10, cleanly above `bitcode::opt::ALL = 1023`).
+pub(crate) const FAST_FP: u32 = 1024;
+
+/// LLVM 3.7 FastMathFlags: `UnsafeAlgebra | nsz | arcp` (`0x19`), keeping `nnan`/`ninf`
+/// off so AMD `amdxc64.dll` preserves NaN/Inf guards in indirect lighting.
+pub const FAST_FP_SAFE: u8 = 0x19;
+
+/// LLVM 3.7 FastMathFlags: full `fast` (`0x1f`: `UnsafeAlgebra | nnan | ninf | nsz | arcp`).
+pub const FAST_FP_FULL: u8 = 0x1f;
+
+/// Effective LLVM FastMathFlags byte for non-strict float binary ops on this host:
+/// - `LARP_AMD_FAST_FP=0` / `off` / `strict` -> `0` (strict IEEE on any host)
+/// - `LARP_AMD_FAST_FP=1` / `full` -> `0x1f` (full fast-math on any host)
+/// - `LARP_AMD_FAST_FP=safe` / `0x19` -> `0x19` (NaN/Inf-safe fast-math)
+/// - unset: `0x19` on AMD (safe FMA + `arcp` + reassociation without breaking NaN/Inf
+///   guards), `0x1f` on non-AMD hosts.
+///
+/// Read dynamically against `lower::host_is_amd()` so the shader cache key and translation
+/// agree once the host GPU vendor is detected.
+pub fn fast_fp_flags() -> u8 {
+    static OVERRIDE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        parse_fast_fp_override(std::env::var("LARP_AMD_FAST_FP").ok().as_deref())
+    });
+    fast_fp_flags_for(lower::host_is_amd(), ov)
+}
+
+fn parse_fast_fp_override(value: Option<&str>) -> Option<u8> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "strict") => Some(0),
+        Some("1" | "on" | "true" | "full" | "0x1f") => Some(FAST_FP_FULL),
+        Some("safe" | "0x19") => Some(FAST_FP_SAFE),
+        _ => None,
+    }
+}
+
+fn fast_fp_flags_for(is_amd: bool, ov: Option<u8>) -> u8 {
+    ov.unwrap_or(if is_amd { FAST_FP_SAFE } else { FAST_FP_FULL })
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: every pass (`bitcode::opt::ALL | FAST_FP`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -251,7 +292,8 @@ pub fn join_edges() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it. 128 hoist handles, 256 LICM, 512 guarded
+///   demand, 1024 Fast-FP (`FAST_FP`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -284,7 +326,8 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    let all = bitcode::opt::ALL | FAST_FP;
+    parsed.map_or(all, |n| n & all)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1745,5 +1788,23 @@ mod no_live_quads_tests {
         assert!(rdna4_device(0x7590)); // Navi 44 (RX 9060 XT)
         assert!(!rdna4_device(0x744C)); // Navi 31 (RX 7900 XTX)
         assert!(!rdna4_device(0x73BF)); // Navi 21 (RX 6900 XT)
+    }
+
+    #[test]
+    fn fast_fp_defaults_to_safe_0x19_on_amd_and_honors_overrides() {
+        use super::{
+            FAST_FP, FAST_FP_FULL, FAST_FP_SAFE, fast_fp_flags_for, parse_fast_fp_override,
+            parse_shader_opt,
+        };
+        assert_eq!(FAST_FP, 1024);
+        assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
+        assert_eq!(parse_shader_opt(Some("1023")) & FAST_FP, 0);
+        assert_eq!(parse_shader_opt(Some("0x400")), FAST_FP);
+        assert_eq!(fast_fp_flags_for(true, None), FAST_FP_SAFE);
+        assert_eq!(fast_fp_flags_for(false, None), FAST_FP_FULL);
+        assert_eq!(fast_fp_flags_for(true, parse_fast_fp_override(Some("1"))), FAST_FP_FULL);
+        assert_eq!(fast_fp_flags_for(true, parse_fast_fp_override(Some("0"))), 0);
+        assert_eq!(fast_fp_flags_for(false, parse_fast_fp_override(Some("safe"))), FAST_FP_SAFE);
+        assert_eq!(fast_fp_flags_for(false, parse_fast_fp_override(Some("off"))), 0);
     }
 }

@@ -621,7 +621,7 @@ fn may_end_lane(f: &Func) -> bool {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | LICM | GUARDED) != 0)
+        let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | LICM | GUARDED) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED) != 0 {
@@ -713,6 +713,22 @@ impl Module {
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
             if self.fold_simple_diamonds() {
                 dead_clean = false;
+            }
+        }
+        if self.fast_fp_flags != 0
+            && self.allow_fmad_contract
+            && passes & FOLD != 0
+            && !self.blocks.is_empty()
+        {
+            if self.contract_non_strict_fmad() {
+                dead_clean = false;
+                // `contract_non_strict_fmad` may declare `dx.op.tertiary.f32`,
+                // growing `self.funcs` beyond the earlier `effects` table.
+                if let Some(eff) = &mut effects {
+                    if eff.len() != self.funcs.len() {
+                        *eff = self.effects();
+                    }
+                }
             }
         }
         if passes & DEAD != 0 {
@@ -3666,6 +3682,112 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// Contracts single-use, same-block `fmul` + `fadd` (and `fmul` + `fsub` with
+    /// a finite constant) into `dx.op.tertiary.f32(FMad)` ONLY for instructions
+    /// outside [`Module::strict_fp_insts`], preserving bit-exact `SV_Position`,
+    /// `SV_Depth*`, `isSpecialFloat`, and non-finite operands.
+    fn contract_non_strict_fmad(&mut self) -> bool {
+        let strict_fp = self.strict_fp_insts();
+        let reached = self.reached();
+        let mut uses = vec![0u32; self.insts.len()];
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &blk.body {
+                def_block[id as usize] = b;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                uses[u as usize] += 1;
+            }
+        }
+        let mut fmad_decl: Option<(u32, V)> = None;
+        let mut contracted = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            if !reached[b] {
+                continue;
+            }
+            for pos in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[pos];
+                if strict_fp[i as usize]
+                    || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                {
+                    continue;
+                }
+                let single_mul = |v: V| -> Option<(V, V)> {
+                    let V::Inst(mi) = v else { return None };
+                    if uses[mi as usize] != 1
+                        || def_block[mi as usize] != b
+                        || strict_fp[mi as usize]
+                    {
+                        return None;
+                    }
+                    match self.insts[mi as usize].op {
+                        Op::Bin(Bin::Mul, x, y) => Some((x, y)),
+                        _ => None,
+                    }
+                };
+                let fmad_operands = match self.insts[i as usize].op {
+                    Op::Bin(Bin::Add, a, b_op) => {
+                        if let Some((x, y)) = single_mul(a) {
+                            Some((x, y, b_op))
+                        } else if let Some((x, y)) = single_mul(b_op) {
+                            Some((x, y, a))
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b_op) => {
+                        if let Some((x, y)) = single_mul(a)
+                            && let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite())
+                        {
+                            Some((x, y, self.f32((-kb).to_bits())))
+                        } else if let Some((x, y)) = single_mul(b_op) {
+                            if let Some(kx) = self.f32_value(x).filter(|v| v.is_finite()) {
+                                Some((self.f32((-kx).to_bits()), y, a))
+                            } else if let Some(ky) = self.f32_value(y).filter(|v| v.is_finite()) {
+                                Some((x, self.f32((-ky).to_bits()), a))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((x, y, z)) = fmad_operands {
+                    let (fmad_fn, k46) = *fmad_decl.get_or_insert_with(|| {
+                        let f32t = self.float();
+                        let i32t = self.int(32);
+                        let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+                        let V::Func(f) =
+                            self.function("dx.op.tertiary.f32", sig, Some(Attr::ReadNone), false)
+                        else {
+                            unreachable!()
+                        };
+                        (f, self.i32(46))
+                    });
+                    self.insts[i as usize].op = Op::Call(fmad_fn, vec![k46, x, y, z]);
+                    contracted = true;
+                }
+            }
+        }
+        contracted
     }
 
     /// [`FACTS`]: a test made again behind a join (`jaxe 735b23a2`).
@@ -9502,8 +9624,8 @@ mod tests {
         assert_eq!(MODULE & HOIST, HOIST);
         assert_eq!(DEFAULT, 127);
         assert_eq!(ALL, 1023);
-        assert_eq!(crate::emit::parse_shader_opt(None), ALL);
-        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(None), ALL | crate::emit::FAST_FP);
+        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL | crate::emit::FAST_FP);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
@@ -10716,8 +10838,8 @@ mod tests {
         assert_eq!(DEFAULT, 127);
         assert_eq!(MODULE, 991);
         assert_eq!(ALL, 1023);
-        assert_eq!(crate::emit::parse_shader_opt(None), ALL);
-        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(None), ALL | crate::emit::FAST_FP);
+        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL | crate::emit::FAST_FP);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("639")), DEFAULT | GUARDED);
@@ -10878,8 +11000,8 @@ mod tests {
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
         assert_eq!(crate::emit::parse_shader_opt(Some("383")), DEFAULT | LICM);
         assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL);
-        assert_eq!(crate::emit::parse_shader_opt(None), ALL);
-        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(None), ALL | crate::emit::FAST_FP);
+        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL | crate::emit::FAST_FP);
 
         // A/B `127` vs `383` on a hoistable loop: bit off adds no preheader and
         // leaves invariants inside the loop; bit on hoists them.
@@ -11296,5 +11418,49 @@ mod thread_tests {
         );
         assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
         assert!(reached[skip2] && reached[work]);
+    }
+
+    #[test]
+    fn fast_fp_fmad_contracts_non_strict_and_protects_strict_outputs() {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let voidt = m.void();
+        let read_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let read_fn = m.function("dx.op.loadInput.f32", read_ty, Some(Attr::ReadNone), false);
+        let store_ty = m.func_ty(voidt, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store_fn = m.function("dx.op.storeOutput.f32", store_ty, None, false);
+        let b = m.new_block();
+        let (k0, k1, k4, k5, c0) = (m.i32(0), m.i32(1), m.i32(4), m.i32(5), m.i8(0));
+        let x = m.call(b, read_fn, vec![k4, k0]);
+        let y = m.call(b, read_fn, vec![k4, k1]);
+        let z = m.call(b, read_fn, vec![k4, k5]);
+        // Output 0 (SV_Position, strict): must NOT contract.
+        let strict_mul = m.bin(b, Bin::Mul, x, y);
+        let strict_add = m.bin(b, Bin::Add, strict_mul, z);
+        m.call(b, store_fn, vec![k5, k0, k0, c0, strict_add]);
+        // Output 1 (color, non-strict): MUST contract into FMad (op 46).
+        let fast_mul = m.bin(b, Bin::Mul, y, z);
+        let fast_add = m.bin(b, Bin::Add, fast_mul, x);
+        m.call(b, store_fn, vec![k5, k1, k0, c0, fast_add]);
+        m.terminate(b, Term::Ret);
+
+        m.set_fast_fp_flags(crate::emit::FAST_FP_SAFE);
+        m.set_strict_outputs(vec![0]);
+        m.set_allow_fmad_contract(true);
+        m.optimise(DEAD | FOLD);
+
+        let V::Inst(si) = strict_add else { unreachable!() };
+        let V::Inst(fi) = fast_add else { unreachable!() };
+        assert!(matches!(m.insts[si as usize].op, Op::Bin(Bin::Add, ..)));
+        assert!(matches!(m.insts[fi as usize].op, Op::Call(f, ref args)
+            if m.funcs[f as usize].name == "dx.op.tertiary.f32"
+                && args.len() == 4
+                && m.int_value(args[0]) == Some(46)));
+        // Dead `fast_mul` was dropped after contraction.
+        let V::Inst(fmi) = fast_mul else { unreachable!() };
+        assert!(!m.blocks[b].body.contains(&fmi));
+        m.write();
     }
 }
