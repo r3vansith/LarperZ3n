@@ -472,6 +472,107 @@ const OVER: &[&str] = &[
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
+/// The programs of [`OVER`] whose groups in x follow the screen: one per
+/// 8x8 tile, or 8 per 16x16 tile (the final gathers). The others there go
+/// by content. By hash, in order. (`LARP_INDIRECT_SPLIT`, [`parts_of`].)
+const OVER_SCREEN: &[(&str, Screen)] = &[
+    ("1f1fbd86759b3da2", Screen::Tiles8),     // ProjDecalReduceClassification_Scalarized
+    ("2dc364df5d3278b8", Screen::Gather16x8), // FinalGather_0_1_1_0
+    ("34992f2b65a789a5", Screen::Tiles8),     // TemporalResolve1_Alpha
+    ("71883e40620a567a", Screen::Tiles8),     // TemporalResolve2_Opaque_FrameStatistics
+    ("940c2635dc1312f4", Screen::Gather16x8), // FinalGather_1_1_1_0
+    ("b96880482a17f632", Screen::Tiles8),     // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", Screen::Tiles8),     // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", Screen::Tiles8),     // Transmission
+    ("e4a9f58e3acfcf7b", Screen::Tiles8),     // ProjDecalResolve_Scalarized
+];
+
+/// How a program of [`OVER_SCREEN`] counts its groups in x.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Screen {
+    /// One group per 8x8 tile: 57,600 at 2560x1440, 129,600 at 3840x2160.
+    Tiles8,
+    /// Eight groups per 16x16 tile: 115,200 at 2560x1440.
+    Gather16x8,
+}
+
+impl Screen {
+    /// The groups in x at `width` x `height`.
+    fn groups(self, width: u32, height: u32) -> u64 {
+        match self {
+            Screen::Tiles8 => u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)),
+            Screen::Gather16x8 => u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8,
+        }
+    }
+}
+
+/// The parts of [`PART`] groups a dispatch of `screen` needs at `width` x
+/// `height`: at least one, at most [`SPLIT`] (unknown size: [`SPLIT`]).
+fn parts_for(screen: Screen, width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return SPLIT;
+    }
+    screen.groups(width, height).div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+}
+
+/// The title's largest screen size, `width << 32 | height` (0: not known):
+/// the larger of its render size and the output it upscales to, as its frame
+/// reset last set them (`crate::dlss::render_size`), not the swap chain's.
+static TITLE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The title's render size for an output of `output` is `render`
+/// (`crate::dlss::render_size`): what [`parts_of`] keys on.
+pub(crate) fn note_title_size(render: (i32, i32), output: (i32, i32)) {
+    TITLE_SIZE.store(title_size(render, output), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`TITLE_SIZE`]'s value for these sizes: each side the larger.
+fn title_size(render: (i32, i32), output: (i32, i32)) -> u64 {
+    let side = |a: i32, b: i32| a.max(b).max(0) as u32;
+    let (w, h) = (side(render.0, output.0), side(render.1, output.1));
+    (u64::from(w) << 32) | u64::from(h)
+}
+
+/// The title's frame reset began: its sizes are not known until it says
+/// them again.
+pub(crate) fn forget_title_size() {
+    TITLE_SIZE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `LARP_INDIRECT_SPLIT` (on by default, `=0` turns it off; Atlas v1.9 C53):
+/// a dispatch in parts ([`bound_split`]) of a program that follows the screen
+/// ([`OVER_SCREEN`]) executes only the parts the title's size needs; the
+/// parts left out are the empty ones.
+fn indirect_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = indirect_split_from(std::env::var("LARP_INDIRECT_SPLIT").ok().as_deref());
+        if on {
+            tracing::info!(
+                "LARP_INDIRECT_SPLIT (on by default, =0 turns it off): screen-tile dispatches in parts execute only \
+                 the parts the title's size needs (clamped as before; Atlas v1.9 C53)"
+            );
+        }
+        on
+    })
+}
+
+fn indirect_split_from(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
+}
+
+/// The parts of [`bound_split`]'s records to execute for program `hash`.
+pub(crate) fn parts_of(hash: &str) -> u32 {
+    if !indirect_split_on() {
+        return SPLIT;
+    }
+    let Ok(i) = OVER_SCREEN.binary_search_by(|(h, _)| (*h).cmp(hash)) else {
+        return SPLIT;
+    };
+    let size = TITLE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    parts_for(OVER_SCREEN[i].1, (size >> 32) as u32, size as u32)
+}
+
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
@@ -738,5 +839,40 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn indirect_split_on_by_default_and_zero_turns_it_off() {
+        assert!(indirect_split_from(None));
+        assert!(indirect_split_from(Some("1")));
+        assert!(!indirect_split_from(Some("0")));
+        assert!(!indirect_split_from(Some("off")));
+        assert!(!indirect_split_from(Some(" FALSE ")));
+    }
+
+    #[test]
+    fn over_screen_is_sorted_and_subset_of_over() {
+        assert!(OVER_SCREEN.windows(2).all(|w| w[0].0 < w[1].0), "OVER_SCREEN must stay sorted");
+        assert!(OVER_SCREEN.iter().all(|(h, _)| OVER.binary_search(h).is_ok()));
+    }
+
+    #[test]
+    fn screen_tile_parts_drop_empty_second_part_at_1080p() {
+        // 1472x832 render / 1920x1080 output: both Tiles8 (32,400) and Gather16x8 (65,280) fit in 1 part (<= 65,535).
+        assert_eq!(parts_for(Screen::Tiles8, 1920, 1080), 1);
+        assert_eq!(parts_for(Screen::Gather16x8, 1920, 1080), 1);
+        // 2560x1440: Tiles8 = 57,600 (1 part), Gather16x8 = 115,200 (2 parts).
+        assert_eq!(parts_for(Screen::Tiles8, 2560, 1440), 1);
+        assert_eq!(parts_for(Screen::Gather16x8, 2560, 1440), 2);
+        // 3840x2160: both need 2 parts.
+        assert_eq!(parts_for(Screen::Tiles8, 3840, 2160), 2);
+        assert_eq!(parts_for(Screen::Gather16x8, 3840, 2160), 2);
+        // Unknown size falls back to full SPLIT.
+        assert_eq!(parts_for(Screen::Tiles8, 0, 0), SPLIT);
     }
 }

@@ -124,6 +124,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
+    /// (`false` on AMD `0x1002` by default, overrideable via `LARP_COPY_ENHANCED_BARRIER`).
+    copy_enhanced_barrier: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2277,6 +2281,19 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        let vendor_id = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map_or(0, |d| d.VendorId);
+        let copy_enhanced_barrier = copy_enhanced_barrier_for_vendor(
+            vendor_id,
+            std::env::var("LARP_COPY_ENHANCED_BARRIER").ok().as_deref(),
+        );
+        tracing::info!(
+            enabled = copy_enhanced_barrier,
+            amd = (vendor_id == AMD_VENDOR_ID),
+            "copy queue: single-list enhanced barrier batching (LARP_COPY_ENHANCED_BARRIER)"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -2300,6 +2317,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            copy_enhanced_barrier,
         })
     }
 }
@@ -7555,7 +7573,13 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
+        // can trigger 0x887A0006 device hangs on AMD Windows drivers (#2593);
+        // order overlapping runs via separate ExecuteCommandLists submissions
+        // when `copy_enhanced_barrier` is false (default on AMD).
+        if copy_submission_path(opt, runs.len(), self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -16458,5 +16482,53 @@ mod read_copy_layout_tests {
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ],
         );
+    }
+}
+
+const AMD_VENDOR_ID: u32 = 0x1002;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+/// Controls whether single-list `D3D12_BARRIER_TYPE_GLOBAL` batching on the COPY queue
+/// is allowed for an adapter (`LARP_COPY_ENHANCED_BARRIER`, larpcity/larp #2593).
+/// Defaults to `false` on AMD (`0x1002`) where SDMA `GLOBAL` barriers trigger `0x887A0006`.
+fn copy_enhanced_barrier_for_vendor(vendor_id: u32, env_val: Option<&str>) -> bool {
+    let is_amd = vendor_id == AMD_VENDOR_ID;
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !is_amd,
+    }
+}
+
+fn copy_submission_path(opt: bool, run_count: usize, allow_enhanced_barrier: bool) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{AMD_VENDOR_ID, CopySubmissionPath, copy_enhanced_barrier_for_vendor, copy_submission_path};
+
+    const NVIDIA_VENDOR_ID: u32 = 0x10de;
+    const INTEL_VENDOR_ID: u32 = 0x8086;
+
+    #[test]
+    fn amd_defaults_to_separate_submissions_and_env_overrides() {
+        assert!(!copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, None));
+        assert!(copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, None));
+        assert!(copy_enhanced_barrier_for_vendor(INTEL_VENDOR_ID, None));
+        assert_eq!(copy_submission_path(true, 3, false), CopySubmissionPath::SeparateExecutePerRun);
+        assert_eq!(copy_submission_path(true, 3, true), CopySubmissionPath::SingleListGlobalBarrier);
+        assert_eq!(copy_submission_path(true, 1, true), CopySubmissionPath::SeparateExecutePerRun);
+        assert!(copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some("1")));
+        assert!(!copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, Some("off")));
     }
 }

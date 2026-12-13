@@ -331,6 +331,7 @@ pub fn external_active() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::indirect::forget_title_size();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -357,7 +358,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let size = (side(width), side(height));
+    crate::indirect::note_title_size(size, (width, height));
+    size
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).

@@ -7461,8 +7461,9 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         if let Some((param, dword)) = parts {
+            let n = p.stages.first().map_or(crate::indirect::SPLIT, |s| crate::indirect::parts_of(s.shader.hash.as_str()));
             with_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32, |signature| unsafe {
-                for part in 0..crate::indirect::SPLIT {
+                for part in 0..n {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
