@@ -290,6 +290,23 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue (`larpcity/larp#6200`).
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Queued bytes from which an announcement dispatches them to the copy queue
+/// ahead of the next submission (`crate::host::heap_early`).
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
+    if early_due(bytes) {
+        send();
+    }
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -361,6 +378,7 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len });
+            QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
@@ -373,6 +391,7 @@ impl Feed {
             _ => take(from, data, to - from),
         }
         self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len });
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -505,6 +524,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         writing[generation].fetch_add(1, Ordering::AcqRel);
                         let (at, len) = ((a - start) as u64, (b - a) as u64);
                         s.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at, len });
+                        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
                         pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
                         n += 1;
                         i += 1;
@@ -537,6 +557,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
             }
         }
     }
+    try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
     true
 }
 
@@ -842,7 +863,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -1923,6 +1947,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let mut feed = feed();
         let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
@@ -1954,6 +1979,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         let mut feed = feed();
         let Some(heap) = &feed.heap else { return };
         let buffer = heap.shadow.buffer.clone();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
@@ -1987,5 +2013,19 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod early_feed_tests {
+    use super::*;
+
+    #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
+        assert!(25_000_000 / EARLY_BYTES >= 8);
     }
 }
