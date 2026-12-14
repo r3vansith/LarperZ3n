@@ -25,6 +25,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod background;
+mod viewpass;
 mod barriers;
 mod byteviews;
 mod pix;

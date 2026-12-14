@@ -4273,12 +4273,12 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (object, heap) = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .map(|&h| (h, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -4292,8 +4292,14 @@ impl State {
             list.keep(buffer);
         }
         // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
+        const ONCE: usize = crate::viewpass::ASKED;
         if !list.first_use(ONCE) {
+            return Some(gpu);
+        }
+        // `LARP_VIEW_PASS_AHEAD`: the frame's pass was made ahead of the frame into a
+        // list of its own, sent before the first list that asked here (`crate::viewpass`).
+        if crate::viewpass::serves(object) {
+            crate::viewpass::catch_up_at_record(heap, host, list);
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -4313,6 +4319,21 @@ impl State {
         if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
+        Self::heap_pass(heap, host, list, frame);
+        drop(_pass);
+        Some(gpu)
+    }
+
+    /// The pass of [`State::heap_buffers`] over the buffer views of `heap`
+    /// (its host side `host`) for `frame`: refreshes hang on `list`. Run inside
+    /// the first list of a frame that asks, or ahead of the frame in a list of
+    /// its own (`crate::viewpass`).
+    pub(crate) fn heap_pass(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        list: &HostList,
+        frame: u64,
+    ) {
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4502,7 +4523,6 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
-        drop(_pass);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -4521,7 +4541,54 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
+    }
+
+    /// Catches up buffer-view slots written after `crate::viewpass`'s pass took
+    /// its look. Returns `None` if the heap has had no pass yet, or if `wait`
+    /// is false and a pass currently holds `HEAP_PICKS`.
+    pub(crate) fn heap_catch_up(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        list: &HostList,
+        wait: bool,
+    ) -> Option<usize> {
+        let _zone = larp_tracy::zone_fine!("draw: heap buffer views catch-up");
+        let mut kept = if wait {
+            HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match HEAP_PICKS.try_lock() {
+                Ok(kept) => kept,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        };
+        let picks = kept.as_mut()?.get_mut(&(std::ptr::from_ref(host) as usize))?;
+        if picks.passes == 0 {
+            return None;
+        }
+        let mut slots = host.buffer_changes();
+        if slots.is_empty() {
+            return Some(0);
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut asks = Vec::with_capacity(slots.len());
+        for &index in &slots {
+            drop(picks.take(index));
+            let Some(handle) = heap.handle(index) else { continue };
+            let Some(view) = host.mirror(index, handle, true) else { continue };
+            let Some((found, watch)) = crate::descriptor::host::buffer_copy_watched(&view) else { continue };
+            let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+            if let Some((shadow, from, to)) = &copy {
+                asks.push((shadow.clone(), *from, *to));
+            }
+            picks.put(index, Picked { copy, watch, entry: crate::descriptor::entry_at(handle) });
+        }
+        drop(kept);
+        for (shadow, from, to) in asks {
+            shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        Some(slots.len())
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

@@ -1357,6 +1357,12 @@ impl HostHeap {
         std::mem::take(&mut *changed).into_iter().collect()
     }
 
+    /// How many title slots the next [`HostHeap::buffer_changes`] would return,
+    /// without taking them (`crate::viewpass` catch-up).
+    pub(crate) fn buffer_changes_len(&self) -> usize {
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]

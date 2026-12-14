@@ -304,6 +304,12 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// A detached list of the layer's own (`crate::viewpass`), with no title
+    /// uploads or draw state.
+    pub(crate) fn own(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: None }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -371,7 +377,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
+pub(crate) fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
 }
 

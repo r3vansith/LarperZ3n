@@ -262,6 +262,11 @@ fn submit_cut(this: This, lists: &[This]) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
+    // `LARP_VIEW_PASS_AHEAD`: the frame's pass over the heap's buffer views, made ahead in a
+    // list of its own, goes first when one of these lists asked for it.
+    if let Some(list) = crate::viewpass::before(lists) {
+        submit_own(this, host, list);
+    }
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -343,6 +348,7 @@ pub(crate) struct Ahead {
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
+    asks: bool,
 }
 
 // SAFETY: detached host D3D12 lists are free-threaded; queue stays alive until release drains submitahead.
@@ -350,6 +356,7 @@ unsafe impl Send for Ahead {}
 
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
+        let asks = crate::viewpass::asks(lists);
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
@@ -359,6 +366,7 @@ impl Ahead {
             head,
             tail,
             lists: lists.len(),
+            asks,
         }
     }
 
@@ -384,6 +392,7 @@ impl Ahead {
         my_order.extend(order.into_iter().map(|i| base + i));
         mine.extend(taken);
         self.lists += next.lists;
+        self.asks |= next.asks;
         Ok(())
     }
 
@@ -392,6 +401,11 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
+        if self.asks
+            && let Some(list) = crate::viewpass::before_asked()
+        {
+            submit_own(this, host, list);
+        }
         let (now, behind) = if lock(&queue(this).held).is_empty() { (self.head, Vec::new()) } else { (Vec::new(), self.head) };
         for (taken, order) in now {
             crate::host::sendprep::execute_detached(host, taken, order, self.to, [0; 2]);
@@ -414,6 +428,22 @@ impl Ahead {
         }
         release_held(false, Releaser::Queue);
     }
+}
+
+/// A host list of the layer's own (`crate::viewpass`), sent before the title's
+/// lists of the execute under way: at once if the queue holds nothing, else
+/// behind what it holds.
+fn submit_own(this: This, host: &crate::host::Host, list: crate::list::Detached) {
+    {
+        let mut held = lock(&queue(this).held);
+        if !held.is_empty() {
+            held.push(Held::Run(vec![list], vec![0], [0; 2]));
+            drop(held);
+            waiting_push(this as usize);
+            return;
+        }
+    }
+    host.execute_late(vec![list], vec![0], crate::queues::for_kind(queue(this).kind), [0; 2]);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -1130,6 +1160,8 @@ extern "system" fn present(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    // `LARP_VIEW_PASS_AHEAD`: kick the buffer-view heap pass for the next frame.
+    crate::viewpass::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
