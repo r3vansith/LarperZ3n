@@ -59,6 +59,7 @@
 
 use std::hash::{Hash, Hasher};
 
+mod amd_branches;
 mod guarded_facts;
 
 use super::{
@@ -385,6 +386,36 @@ struct Tree {
     idom: Vec<usize>,
 }
 
+impl Tree {
+    /// Lowest common dominator of reached blocks `a` and `b`.
+    pub(super) fn common(&self, mut a: usize, mut b: usize) -> usize {
+        if a == b {
+            return a;
+        }
+        let mut rank = vec![usize::MAX; self.idom.len()];
+        for (pos, &blk) in self.order.iter().enumerate() {
+            rank[blk] = pos;
+        }
+        while a != b {
+            while rank[a] > rank[b] {
+                let d = self.idom[a];
+                if d == a || d == usize::MAX {
+                    return 0;
+                }
+                a = d;
+            }
+            while rank[b] > rank[a] {
+                let d = self.idom[b];
+                if d == b || d == usize::MAX {
+                    return 0;
+                }
+                b = d;
+            }
+        }
+        a
+    }
+}
+
 /// Whether block `a` dominates block `b` (both reached; see [`Tree::idom`]).
 pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
@@ -650,7 +681,14 @@ impl Module {
                 if merging {
                     changed |= self.merge(passes, effects, &mut tree);
                 }
-                if passes & FACTS != 0 && crate::emit::lower::host_is_amd() && self.thread() {
+                if passes & FACTS != 0
+                    && crate::emit::lower::host_is_amd()
+                    && amd_branches::AmdBranches::for_shader(
+                        true,
+                        crate::emit::by_hash::current_hash(),
+                    ) != amd_branches::AmdBranches::Skinning
+                    && self.thread()
+                {
                     changed = true;
                     tree = None;
                     if passes & LICM != 0 {
@@ -674,6 +712,16 @@ impl Module {
                     }
                     changed |= pruned;
                     changed |= self.branch_on_plain_conditions();
+                    if amd_branches::AmdBranches::for_shader(
+                        crate::emit::lower::host_is_amd(),
+                        crate::emit::by_hash::current_hash(),
+                    ) == amd_branches::AmdBranches::Skinning
+                    {
+                        if self.fold_ped_search() {
+                            changed = true;
+                            tree = None;
+                        }
+                    }
                     if changed {
                         dead_clean = false;
                     }
@@ -4337,32 +4385,6 @@ impl Module {
         } else {
             None
         }
-    }
-
-    /// Rewrites conditional branches on negated booleans (`br (xor c, true), a, b` ->
-    /// `br c, b, a`) (`larp-amd 4.7` / `5414ec2`): drops one instruction and avoids an
-    /// AMD `amdxc64` compiler miscompile on the shadow tile classifier (`9991e29feaa26e3e`).
-    fn branch_on_plain_conditions(&mut self) -> bool {
-        let mut changed = false;
-        for b in 0..self.blocks.len() {
-            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
-                continue;
-            };
-            if t == f {
-                continue;
-            }
-            let mut plain = false;
-            while let Some(x) = self.bool_not(c) {
-                c = x;
-                std::mem::swap(&mut t, &mut f);
-                plain = true;
-            }
-            if plain {
-                self.blocks[b].term = Some(Term::CondBr(c, t, f));
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// Simplifies the CFG in place by folding identical-target conditional

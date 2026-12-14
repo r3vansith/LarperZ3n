@@ -64,6 +64,29 @@ const S_NOP: u32 = 0xBF80_0000;
 const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
 const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
 
+/// Whiskey v0.1.2 `SUN_TILE_PACK`: `2f03a2df10503cef` packs material flags for each 16x16
+/// sun-shadow tile. The OR reduction in `s20` can carry bit 5, which saturates the R8_UINT byte
+/// to 255 and falsely sets bit 1 (skip shadow classification). Mask `s20` to 4 bits before
+/// shifting into the upper nibble (`(s9 << 4) + s8`).
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
 fn fog_tile_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_FOG_TILE_BOUNDS").is_none_or(|v| v != "0"))
@@ -76,6 +99,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let opt_in = [(fog_tile_bounds(), FOG_TILE_BOUNDS)];
     CODE.iter()
+        .chain(SUN_TILE_PACK.iter())
         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -673,6 +697,43 @@ mod tiled_shadow_tests {
     fn every_shadow_program_is_stripped_gone() {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sun_tile_pack_tests {
+    use super::SUN_TILE_PACK;
+
+    #[test]
+    fn packed_tile_writes_are_single_word_scalar_edits() {
+        let mut bytes = Vec::new();
+        for (patch, offset) in SUN_TILE_PACK.iter().zip([0x1330, 0x1354]) {
+            assert_eq!((patch.len, patch.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
+            assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
+            bytes.extend(patch.words[0].to_le_bytes());
+        }
+        bytes.extend(0xbf81_0000u32.to_le_bytes());
+        let ins = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(ins[0].name(), Some("s_and_b32"));
+        assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
+        assert_eq!(ins[2].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn material_bits_cannot_set_unrelated_shadow_flags() {
+        let [mask, pack] = SUN_TILE_PACK else { panic!("expected two edits") };
+        let regs = |w: u32| ((w >> 16) & 127, w & 255, (w >> 8) & 255);
+        let (dst, src, literal) = regs(mask.words[0]);
+        let (out, high, low) = regs(pack.words[0]);
+        assert_eq!((dst, src, literal), (9, 20, 128 + 15));
+        assert_eq!((out, high, low), (46, dst, 8));
+        for any in 0..=255u32 {
+            for all in 0..=15 {
+                let packed = ((any & (literal - 128)) << 4) + all;
+                assert_eq!(packed.min(255), ((any << 4) | all) & 255);
+                assert_eq!(packed & 2, all & 2);
+            }
         }
     }
 }

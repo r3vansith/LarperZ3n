@@ -39,6 +39,9 @@ mod dot;
 /// Wave32 lowering-level LDS synchronization coalescing (#772, GPL-3.0-or-later).
 #[path = "lower/w32_barrier.rs"]
 mod w32_barrier;
+/// Exact mesh output counts (`LARP_MESH_EXACT`, ported from DropItLikeItsHot 1.4.1).
+#[path = "meshexact.rs"]
+pub(super) mod meshexact;
 
 type Why = &'static str;
 
@@ -596,6 +599,10 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh, `LARP_MESH_EXACT` on: where the program's own counts are ([`meshexact::plan`]),
+    /// while it holds, and the counts once made.
+    mesh_plan: Option<meshexact::Plan>,
+    mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -2347,6 +2354,42 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Resolves `LARP_HOST_FLOAT` bitmask (bit 0: native FMax/FMin, bit 1: legacy_mul,
+/// bit 2: med3 const-clamp). On AMD RDNA 2/3/4, defaults to `0b101` (bits 0 & 2; bit 1
+/// stays off; `LARP_HOST_FLOAT=0` rolls back) per `larpcity/larp #5506`.
+pub(crate) fn resolve_host_float_bits(raw_bits: Option<u32>, is_amd: bool) -> u32 {
+    if is_amd {
+        raw_bits.unwrap_or(0b101) & 0b101
+    } else {
+        raw_bits.unwrap_or(0) & 0b111
+    }
+}
+
+/// Effective `LARP_HOST_FLOAT` bitmask for this host.
+pub fn host_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
+        return bits & 0b111;
+    }
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let bits = *ASKED.get_or_init(|| {
+        let raw = std::env::var("LARP_HOST_FLOAT").ok()?;
+        let s = raw.trim();
+        if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+            Some(0)
+        } else if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
+            Some(0b111)
+        } else {
+            // Fail closed on invalid values (#5506)
+            match s.parse::<u32>() {
+                Ok(b) if b <= 0b111 => Some(b),
+                _ => Some(0),
+            }
+        }
+    });
+    resolve_host_float_bits(bits, host_is_amd())
+}
+
 /// Whether [`set_host_rdna4`] said the host GPU is an AMD RDNA 4 (RX 9000) card.
 pub fn host_is_rdna4() -> bool {
     HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
@@ -3188,7 +3231,12 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            if meshexact::mesh_exact_on() {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                mesh_plan = meshexact::plan(p, &blocks, GS_ALLOC_REQ).ok();
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3322,6 +3370,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            mesh_plan,
+            mesh_counts: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
@@ -4130,6 +4180,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -5528,6 +5581,22 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // Native FMax/FMin (`#5506`, bit 0 ON by default on AMD RDNA) and exact
+        // skip of the 9-op -0/+0 ordering fixup whenever (-0, +0) is impossible.
+        let nonzero_const = |x: V| {
+            self.s
+                .m
+                .float_k(x)
+                .is_some_and(|k| k.is_normal() || k.is_infinite() || k.is_nan())
+        };
+        if host_float_bits() & 1 != 0
+            || a == b
+            || nonzero_const(a)
+            || nonzero_const(b)
+            || (self.s.m.is_provably_nonneg_f32(a, 4) && self.s.m.is_provably_nonneg_f32(b, 4))
+        {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5920,6 +5989,25 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Native clamp for med3(x, lo_const, hi_const) (`#5506`, bit 2 ON by default on AMD RDNA).
+        if host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && !(x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits())
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary(35, v, lo);
+                return self.binary(36, raised, hi);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -7075,6 +7163,11 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
+        }
+        // `LARP_MESH_EXACT` on (the default) with a plan: the call and the culls at the plan's block exit,
+        // with the program's own counts (`mesh_counts_at`).
+        if self.mesh_plan.is_some() && self.mesh_exact_live() {
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -9042,27 +9135,33 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+            if super::smem_vec() && count > 1 {
+                let mut vals = Vec::with_capacity(count as usize);
+                self.raw_load_dwords(self.cur, h, addr, shift, count, &mut vals);
+                raw.extend(vals.into_iter().map(|x| (x, zero)));
+            } else {
+                for k in 0..count {
+                    let b = self.cur;
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8(1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    let x = self.s.m.extract(b, r, 0);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -9086,26 +9185,34 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+            if super::smem_vec() && count > 1 {
+                let mut vals = Vec::with_capacity(count as usize);
+                self.raw_load_dwords(c, h, addr, shift, count, &mut vals);
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                for k in 0..count {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8(1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    let x = self.s.m.extract(c, r, 0);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -9121,6 +9228,17 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            if super::smem_vec() && constant.is_none() && count > 1 {
+                let whole = self.s.m.i32(!3);
+                let aligned = self.s.m.bin(c, Bin::And, addr, whole);
+                let base = self.s.m.bin(c, Bin::Add, at, aligned);
+                let mut vals = Vec::with_capacity(count as usize);
+                self.raw_load_dwords(c, h, base, None, count, &mut vals);
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
                 let x = match constant {
@@ -12956,29 +13074,24 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let (min, max) = if signed { (38, 37) } else { (40, 39) };
+                let pick = |l: &mut Self, op, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = pick(self, min, a, b);
+                        pick(self, min, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = pick(self, max, a, b);
+                        pick(self, max, t, d)
                     }
                     _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = pick(self, min, a, b);
+                        let hi = pick(self, max, a, b);
+                        let t = pick(self, min, hi, d);
+                        pick(self, max, lo, t)
                     }),
                 }
             }
@@ -15329,6 +15442,7 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            let mesh_guard = self.mesh_count_guard(flat, primitive, mesh_guard);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -15410,6 +15524,7 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        let guard = self.mesh_count_guard(flat, true, guard);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -15433,6 +15548,7 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        let culled = self.mesh_count_cull(culled, indices);
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
@@ -15442,6 +15558,56 @@ impl<'a> Lower<'a> {
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// (`LARP_SMEM_VEC=1`) Loads `count` consecutive dwords from raw buffer `h` at byte offset
+    /// `addr` (plus optional `shift` via [`Self::shifted`]) in chunks of up to 4 dwords per
+    /// `rawBufferLoad.f32` (`mask = (1 << len) - 1, align = 4`).
+    fn raw_load_dwords(
+        &mut self,
+        b: usize,
+        h: V,
+        addr: V,
+        shift: Option<V>,
+        count: u32,
+        out: &mut Vec<V>,
+    ) {
+        let u = self.s.m.undef(self.s.t.i32);
+        let al = self.s.m.i32(4);
+        let mut k = 0u32;
+        while k < count {
+            let len = (count - k).min(4);
+            let mut a = if k == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            if let Some(shift) = shift {
+                let prev = self.cur;
+                self.cur = b;
+                a = self.shifted(a, shift);
+                self.cur = prev;
+            }
+            let mask = self.s.m.i8((1u8 << len) - 1);
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for j in 0..len {
+                let x = self.s.m.extract(b, r, j);
+                let prev = self.cur;
+                self.cur = b;
+                let x = self.as_int(x);
+                self.cur = prev;
+                out.push(x);
+            }
+            k += len;
+        }
     }
 
     /// The per-vertex arbitrary row no mesh output entry names but one

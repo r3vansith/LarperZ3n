@@ -126,7 +126,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane_enabled, host_is_amd, host_is_rdna4,
+    bvh_fences_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna4,
     host_native_f16_override, host_uses_native_f16, host_uses_wave32, parse_host_native_f16_env,
     resolve_host_native_f16, set_host_amd, set_host_max_wave, set_host_rdna4,
     set_host_uses_native_f16,
@@ -255,6 +255,11 @@ fn parse_bool_env(name: &str) -> Option<bool> {
     }
 }
 
+pub(crate) fn on_by_default(v: Option<&str>) -> bool {
+    !v.map(str::trim)
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 /// `LARP_W32_BARRIER_OPT` (default ON; `0`/`off`/`false`/`no` disables):
 /// Wave32 lowering-level LDS synchronization coalescing and hardened `lane_uniform`
 /// first-lane read elision (ported from upstream larp PR #772, GPL-3.0-or-later).
@@ -265,6 +270,24 @@ pub fn w32_barrier_opt() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_bool_env("LARP_W32_BARRIER_OPT").unwrap_or(true))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`smem_vec`].
+    pub(crate) static TEST_SMEM_VEC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SMEM_VEC` (default ON; `0`/`off`/`false`/`no` disables): multi-dword
+/// `s_buffer_load_dwordx2/x4/x8/x16` vectorized into 4-dword `rawBufferLoad.f32` chunks
+/// (ported from DropItLikeItsHot 1.4.1).
+pub fn smem_vec() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SMEM_VEC.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_SMEM_VEC").unwrap_or(true))
 }
 
 /// `LARP_SELECTIVE_SKIPS` (default ON; `0`/`off`/`false`/`no` disables):
