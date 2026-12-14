@@ -69,18 +69,51 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
-    albedo_out[id.xy] = float4(albedo_in[id.xy].rgb, 1.0);
+    float3 a_rgb = albedo_in[id.xy].rgb;
     float4 t = normals_in[id.xy];
+    float3 s_raw = specular_in[id.xy].rgb;
+#if LARP_RR_SKY_FIX
+    // Unwritten G-buffer texels (sky; targets cleared to zero): supply NGX/OpenRR neutral defaults
+    // instead of decoding zero to a straight-down normal with roughness 1.0 (Darner PR #1062).
+    if (!any(t.rgb) && !any(a_rgb) && !any(s_raw))
+    {
+        albedo_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
+        normal_roughness_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+#endif
+    albedo_out[id.xy] = float4(a_rgb, 1.0);
     // Red holds smoothness.
     normal_roughness_out[id.xy] = float4(oct24(t), saturate(1.0 - t.x));
-    float3 s = saturate(specular_in[id.xy].rgb);
+    float3 s = saturate(s_raw);
     float3 a = 1.0 - s * s;
     specular_out[id.xy] = float4(1.0 - a * a, 1.0);
 }
 "#;
 
-fn source() -> String {
-    format!("#define LARP_RR_ROOT \"{ROOT}\"\n{SOURCE}")
+/// Unwritten sky G-buffer defaults for Ray Reconstruction (`LARP_RR_SKY_FIX=0` to disable).
+fn parse_sky_fix(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+fn sky_fix_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sky_fix(std::env::var("LARP_RR_SKY_FIX").ok().as_deref());
+        tracing::info!(on, "DLSS Ray Reconstruction: unwritten sky G-buffer defaults (LARP_RR_SKY_FIX)");
+        on
+    })
+}
+
+fn source(sky_fix: bool) -> String {
+    format!(
+        "#define LARP_RR_ROOT \"{ROOT}\"\n#define LARP_RR_SKY_FIX {}\n{SOURCE}",
+        u32::from(sky_fix)
+    )
 }
 
 /// The compiled pass.
@@ -127,7 +160,7 @@ pub(crate) fn ready() -> bool {
 
 fn make() -> Option<Pass> {
     let host = crate::host::host()?;
-    let code = match crate::host::compile(&source(), s!("larp_rr_decode"), s!("cs_5_1")) {
+    let code = match crate::host::compile(&source(sky_fix_on()), s!("larp_rr_decode"), s!("cs_5_1")) {
         Ok(code) => code,
         Err(e) => {
             tracing::warn!(error = %e, "DLSS Ray Reconstruction: the guide decode shader did not compile");
@@ -425,8 +458,11 @@ mod tests {
 
     #[test]
     fn the_shader_matches_and_views_decode_srgb_albedo_only() {
-        let s = source();
+        let s = source(true);
         assert!(s.contains(&format!("#define LARP_RR_ROOT \"{ROOT}\"")));
+        assert!(s.contains("#define LARP_RR_SKY_FIX 1"));
+        assert!(source(false).contains("#define LARP_RR_SKY_FIX 0"));
+        assert!(parse_sky_fix(None) && parse_sky_fix(Some("1")) && !parse_sky_fix(Some("0")) && !parse_sky_fix(Some("off")));
         assert!(
             s.contains("2.0 / 4095.0")
                 && s.contains("(b.y & 15u) << 8")
