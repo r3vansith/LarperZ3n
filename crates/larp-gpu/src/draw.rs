@@ -4823,6 +4823,7 @@ impl State {
                 _ => unsafe { list.list.Dispatch(x, y, z) },
             }
         }
+        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7758,6 +7759,9 @@ impl State {
                 )
             });
         }
+        if kind == DISPATCH {
+            order_compute_output(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7773,6 +7777,21 @@ impl State {
             list.draw_counts.drew();
         }
         true
+    }
+}
+
+/// Orders GPU UAV writes from `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`)
+/// before later shaders and indirect draws on the same queue (`larpcity/larp #5243` / `#3622`).
+fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+    if let Some(wait) = pipeline.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash)) {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                "window visibility: ordered CS_DistanceWindowEmissivesCulling (a1f6cdf8874960a9) writes on the GPU \
+                 (larpcity/larp #5243, LARP_WINDOW_CULL_ORDER=0 disables)"
+            )
+        });
     }
 }
 
