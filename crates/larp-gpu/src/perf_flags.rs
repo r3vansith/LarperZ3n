@@ -35,14 +35,22 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
-/// `LARP_UPLOAD_ON_DIRECT=0` restores the separate SDMA `copy_queue` for host
-/// buffer/piece uploads (on by default). On RDNA 4, routing uploads onto the
-/// `GRAPHICS` (DIRECT) queue eliminates cross-queue WDDM fence waits
-/// (`behind_copies` / `copies_behind_tiles`), matching `MrEikka/jaxe`.
+/// `LARP_UPLOAD_ON_DIRECT=1`: opt-in routing of host buffer/piece uploads onto
+/// the `GRAPHICS` (DIRECT) queue instead of the separate SDMA `copy_queue`
+/// (OFF by default, matching `MrEikka/jaxe`'s `JAXE_COPY_ON_GRAPHICS`).
 #[inline]
 pub(crate) fn upload_on_direct() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_UPLOAD_ON_DIRECT", "host buffer/piece uploads on GRAPHICS queue")
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_UPLOAD_ON_DIRECT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        tracing::info!(
+            on,
+            "perf: host buffer/piece uploads on GRAPHICS queue (LARP_UPLOAD_ON_DIRECT)"
+        );
+        on
+    })
 }
 
 #[inline]

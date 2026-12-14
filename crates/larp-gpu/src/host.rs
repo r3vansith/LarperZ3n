@@ -7308,7 +7308,9 @@ impl Host {
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
+                if !crate::perf_flags::upload_on_direct() {
+                    self.copies_behind_tiles();
+                }
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -7637,46 +7639,41 @@ impl Host {
         };
         let mut first_list: Option<Small> = None;
         if crate::perf_flags::upload_on_direct() {
-            let mut exec_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(runs.len());
-            let mut closed_lists: Vec<Small> = Vec::with_capacity(runs.len());
+            // Order the graphics queue behind any in-flight compute work that may
+            // touch the destinations; copies then run in graphics-queue order
+            // (matches MrEikka/jaxe `copy_send_on_graphics`).
+            self.graphics_send(crate::queues::SEND_READBACK, |_| false);
             let mut local = [0u64; 2 * COPY_CLASSES];
-            let built = unsafe {
-                (|| -> windows::core::Result<()> {
-                    for run in &mut runs {
-                        let Some((lease, list)) = self.small_list() else {
-                            fail(format_args!("no list for graphics-queue copies"));
-                        };
-                        crate::cardzones::layer(&list, true, "layer: copies on graphics");
+            let num_lists = runs.len() as u64;
+            for run in &mut runs {
+                let Some((lease, list)) = self.small_list() else {
+                    fail(format_args!("no list for graphics-queue copies"));
+                };
+                crate::cardzones::layer(&list, true, "layer: copies on graphics");
+                let built = unsafe {
+                    (|| -> windows::core::Result<ID3D12CommandList> {
                         emit_run(&list, run, &mut local);
                         crate::cardzones::layer_close(&list);
                         list.Close()?;
-                        exec_lists.push(Some(list.cast()?));
-                        closed_lists.push((lease, list));
-                    }
-                    if !exec_lists.is_empty() {
-                        crate::submitzones::host(|| {
-                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&exec_lists);
-                        });
-                    }
-                    Ok(())
-                })()
-            };
-            if let Err(e) = built {
-                fail(format_args!("copies could not be sent on the graphics queue ({e})"));
-            }
-            if !closed_lists.is_empty() {
+                        list.cast()
+                    })()
+                };
+                let cmd = match built {
+                    Ok(cmd) => cmd,
+                    Err(e) => fail(format_args!("copies could not be sent on the graphics queue ({e})")),
+                };
+                crate::submitzones::host(|| unsafe {
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd)]);
+                });
                 self.card_sent(crate::queues::GRAPHICS);
-                let num_lists = closed_lists.len() as u64;
-                for small in closed_lists {
-                    keep_small(number, small, Vec::new());
-                }
-                for (idx, val) in local.into_iter().enumerate() {
-                    if val != 0 {
-                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                    }
-                }
-                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(num_lists, Ordering::Relaxed);
+                keep_small(number, (lease, list), Vec::new());
             }
+            for (idx, val) in local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(num_lists, Ordering::Relaxed);
             return;
         }
         // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
