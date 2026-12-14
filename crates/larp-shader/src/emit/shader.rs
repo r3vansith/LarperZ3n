@@ -869,7 +869,20 @@ impl Shader {
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         let passes = super::bitcode::opt::module_passes(super::shader_opt(), compute);
         if passes != 0 {
-            self.m.optimise(passes);
+            let ctx = if super::shader_d2() {
+                super::bitcode::opt::OptContext {
+                    is_compute: compute,
+                    is_mesh: self.mesh.is_some(),
+                    threads: self.threads,
+                    wave_size: self.wave_size,
+                    host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                    title_lds_dwords: self.lds_dwords,
+                    total_lds_dwords: self.lds_dwords,
+                }
+            } else {
+                super::bitcode::opt::OptContext::default()
+            };
+            self.m.optimise_with(passes, &ctx);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

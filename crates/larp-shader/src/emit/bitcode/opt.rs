@@ -76,6 +76,7 @@ use std::hash::{Hash, Hasher};
 
 mod amd_branches;
 mod guarded_facts;
+mod vodka_amd;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -120,6 +121,27 @@ pub const MODULE: u32 =
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
 /// Every recognized pass bit, including opt-in [`HOIST`], [`LICM`], [`GUARDED`] and [`VALUES`].
 pub const ALL: u32 = MODULE | FIRST;
+
+// Internal D2 pass selectors (`d2.rs`, controlled at runtime by `LARP_SHADER_D2=1`,
+// and individually selectable by `d2::tests` via `optimise_with`).
+pub(super) const BARRIER: u32 = 1 << 24;
+pub(super) const LDSRANGE: u32 = 1 << 25;
+pub(super) const WAVESPLIT: u32 = 1 << 26;
+pub(super) const DESCHOIST: u32 = 1 << 27;
+pub(super) const MEMFENCE: u32 = 1 << 28;
+const D2_ALL: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
+
+/// Structural metadata supplied by `Shader::finish` to D2 module passes (`d2.rs`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptContext {
+    pub is_compute: bool,
+    pub is_mesh: bool,
+    pub threads: Option<[u32; 3]>,
+    pub wave_size: Option<u32>,
+    pub host_wave: u32,
+    pub title_lds_dwords: u32,
+    pub total_lds_dwords: u32,
+}
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -465,17 +487,22 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
     /// Per block: its immediate dominator (the entry's own; `usize::MAX`
     /// for a block not reached).
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
 }
 
 impl Tree {
+    /// Whether block `a` dominates block `b`.
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
+        dominates(&self.idom, a, b)
+    }
+
     /// Lowest common dominator of reached blocks `a` and `b`.
     pub(super) fn common(&self, mut a: usize, mut b: usize) -> usize {
         if a == b {
@@ -641,7 +668,7 @@ impl Facts {
     }
 }
 
-fn mask(bits: u32) -> u64 {
+pub(super) fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
 
@@ -655,7 +682,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -666,7 +693,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -743,12 +770,22 @@ fn may_end_lane(f: &Func) -> bool {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        self.optimise_placing(passes, VALUES_MIN_MERGED);
+        self.optimise_placing_with(passes, VALUES_MIN_MERGED, &OptContext::default());
+    }
+
+    /// Runs the clean-up passes named in `passes` with shader metadata for D2 (`d2.rs`).
+    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) {
+        self.optimise_placing_with(passes, VALUES_MIN_MERGED, ctx);
     }
 
     /// [`Self::optimise`], with the least number of instructions [`VALUES`]
     /// must merge to be kept ([`VALUES_MIN_MERGED`] outside tests).
     fn optimise_placing(&mut self, passes: u32, least_merged: usize) {
+        self.optimise_placing_with(passes, least_merged, &OptContext::default());
+    }
+
+    fn optimise_placing_with(&mut self, passes: u32, least_merged: usize, ctx: &OptContext) {
+        let vodka_on = crate::emit::vodka_passes();
         let mut effects = (passes
             & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | LICM | GUARDED | VALUES)
             != 0)
@@ -774,6 +811,9 @@ impl Module {
                 let mut changed = passes & HOIST != 0 && self.hoist_handles();
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
+                    if vodka_on {
+                        changed |= self.simplify_select_trees();
+                    }
                 }
                 if merging {
                     changed |= self.merge(passes, effects, &mut tree);
@@ -867,6 +907,60 @@ impl Module {
             if self.fold_simple_diamonds() {
                 dead_clean = false;
             }
+            if vodka_on && self.merge_linear_blocks() {
+                dead_clean = false;
+            }
+        }
+        #[cfg(test)]
+        let d2_mask = passes & D2_ALL;
+        #[cfg(not(test))]
+        let d2_mask = if crate::emit::shader_d2() && passes != 0 {
+            D2_ALL
+        } else {
+            0
+        };
+        if d2_mask != 0 && !self.blocks.is_empty() {
+            let mut d2_changed = false;
+            if d2_mask & WAVESPLIT != 0 {
+                d2_changed |= self.pass_wavesplit(ctx);
+            }
+            if d2_mask & LDSRANGE != 0 {
+                d2_changed |= self.pass_ldsrange(ctx);
+            }
+            if d2_mask & DESCHOIST != 0 {
+                d2_changed |= self.pass_deschoist(ctx);
+            }
+            if d2_mask & BARRIER != 0 {
+                d2_changed |= self.pass_barrier(ctx);
+            }
+            if d2_mask & MEMFENCE != 0 {
+                d2_changed |= self.pass_memfence(ctx);
+            }
+            if d2_changed {
+                dead_clean = false;
+                if let Some(eff) = &mut effects {
+                    if eff.len() != self.funcs.len() {
+                        *eff = self.effects();
+                    }
+                }
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    let eff = effects.as_deref().expect("effects computed");
+                    let mut post_tree = None;
+                    for _ in 0..4 {
+                        let mut changed = self.merge(passes, eff, &mut post_tree);
+                        if passes & FOLD != 0 {
+                            let pruned = self.prune();
+                            if pruned {
+                                post_tree = None;
+                            }
+                            changed |= pruned;
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if self.fast_fp_flags != 0
             && self.allow_fmad_contract
@@ -888,6 +982,10 @@ impl Module {
             if !dead_clean {
                 let effects = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(effects);
+            }
+            if vodka_on && !self.blocks.is_empty() {
+                self.narrow_raw_loads();
+                self.dedup_barriers();
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
@@ -918,7 +1016,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1522,7 +1620,7 @@ impl Module {
             && (pb.bound.is_some() || single_guard == Some(b) || self.is_pos_normal_f32_const(a))
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -2479,7 +2577,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -6606,6 +6704,9 @@ mod tests {
             for _ in 0..8 {
                 let mut changed = fresh.hoist_handles();
                 changed |= fresh.factor_select_i1();
+                if crate::emit::vodka_passes() {
+                    changed |= fresh.simplify_select_trees();
+                }
                 changed |= fresh.merge(ALL, &effects, &mut None);
                 changed |= fresh.coalesce_raw_loads(&effects);
                 changed |= fresh.retype_float_phis();
@@ -6631,8 +6732,18 @@ mod tests {
                     break;
                 }
             }
+            if fresh.fold_simple_diamonds() {
+                dead_clean = false;
+            }
+            if crate::emit::vodka_passes() && fresh.merge_linear_blocks() {
+                dead_clean = false;
+            }
             if !dead_clean {
                 fresh.drop_dead_insts(&effects);
+            }
+            if crate::emit::vodka_passes() && !fresh.blocks.is_empty() {
+                fresh.narrow_raw_loads();
+                fresh.dedup_barriers();
             }
             fresh.drop_unused_functions();
             fresh.drop_unused_tables();

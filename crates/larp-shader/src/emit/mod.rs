@@ -290,6 +290,23 @@ pub fn smem_vec() -> bool {
     *ON.get_or_init(|| parse_bool_env("LARP_SMEM_VEC").unwrap_or(true))
 }
 
+/// `LARP_SHADER_D2` (default ON; `0`/`off`/`false`/`no` disables): title-neutral D2
+/// lifting passes (`d2.rs`: barrier refinement, LDS range proofs, wave64 split-wave
+/// uniform folding, descriptor/address hoisting & adjacent SRV merging, memfence
+/// coalescing; ported from DropItLikeItsHot 1.4.1 / Atlas C47/C64/C65B).
+pub fn shader_d2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_SHADER_D2").unwrap_or(true))
+}
+
+/// `LARP_VODKA_PASSES` (default ON; `0`/`off`/`false`/`no` disables): AMD-safe subset
+/// of vodka/dlih DXIL clean-up passes (`simplify_select_trees`, `merge_linear_blocks`,
+/// `narrow_raw_loads`, `dedup_barriers`; excludes `WAVE_UNIFORM`).
+pub fn vodka_passes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_VODKA_PASSES").unwrap_or(true))
+}
+
 /// `LARP_SELECTIVE_SKIPS` (default ON; `0`/`off`/`false`/`no` disables):
 /// Strips only the `s_cbranch_execz` skips enclosing offsets that blocked lowering,
 /// leaving unrelated per-lane skips intact so inactive waves skip dead work.
