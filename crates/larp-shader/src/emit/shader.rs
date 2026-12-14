@@ -866,6 +866,7 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp_flags != 0);
+        self.m.pixel_stage = self.pixel;
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         let passes = super::bitcode::opt::module_passes(super::shader_opt(), compute);
         if passes != 0 {
@@ -884,6 +885,9 @@ impl Shader {
             };
             self.m.optimise_with(passes, &ctx);
             let used = self.m.usage();
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),

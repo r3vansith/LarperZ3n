@@ -307,6 +307,19 @@ pub fn vodka_passes() -> bool {
     *ON.get_or_init(|| parse_bool_env("LARP_VODKA_PASSES").unwrap_or(true))
 }
 
+/// `LARP_GFX_REG_OPT` (default ON; `0`/`off`/`false`/`no` disables): sinks pixel-shader
+/// `dx.op.loadInput.*` reads down to the nearest common dominator of their uses
+/// (ported from Whiskey v0.1.2) to reduce live interpolator VGPR pressure.
+pub fn gfx_reg_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_GFX_REG_OPT").unwrap_or(true))
+}
+
+pub use bitcode::opt::guarded::{
+    lighting_gates_enabled, loop_lighting_gates_enabled, pixel_wave_skip_enabled,
+    wave_fast_skip_enabled,
+};
+
 /// `LARP_SELECTIVE_SKIPS` (default ON; `0`/`off`/`false`/`no` disables):
 /// Strips only the `s_cbranch_execz` skips enclosing offsets that blocked lowering,
 /// leaving unrelated per-lane skips intact so inactive waves skip dead work.

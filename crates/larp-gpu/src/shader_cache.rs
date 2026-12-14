@@ -87,6 +87,15 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
+            larp_shader::emit::host_float_bits() as u8,
+            u8::from(larp_shader::emit::smem_vec()),
+            u8::from(larp_shader::emit::shader_d2()),
+            u8::from(larp_shader::emit::vodka_passes()),
+            u8::from(larp_shader::emit::gfx_reg_opt()),
+            u8::from(larp_shader::emit::lighting_gates_enabled()),
+            u8::from(larp_shader::emit::wave_fast_skip_enabled()),
+            u8::from(larp_shader::emit::loop_lighting_gates_enabled()),
+            u8::from(larp_shader::emit::pixel_wave_skip_enabled()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

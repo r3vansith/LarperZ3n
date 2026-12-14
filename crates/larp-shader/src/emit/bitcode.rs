@@ -296,6 +296,9 @@ pub(crate) struct Module {
     /// Whether the module declares SM 6.2 native 16-bit types (`i8:8-i16:16-f16:16`
     /// data layout; adapted from upstream larp PR #3656, GPL-3.0-or-later).
     pub(crate) native_low_precision: bool,
+    /// Whether this module is a pixel shader (gates `LARP_GFX_REG_OPT` input sinking
+    /// and `LARP_PIXEL_WAVE_SKIP` in `opt::guarded`).
+    pub(crate) pixel_stage: bool,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
