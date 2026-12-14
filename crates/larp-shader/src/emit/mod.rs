@@ -127,9 +127,9 @@ pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, sum
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna4,
-    host_native_f16_override, host_uses_native_f16, host_uses_wave32, parse_host_native_f16_env,
-    resolve_host_native_f16, set_host_amd, set_host_max_wave, set_host_rdna4,
-    set_host_uses_native_f16,
+    host_native_f16_override, host_uses_native_f16, host_uses_wave32, mesh_wave32_enabled,
+    parse_host_native_f16_env, resolve_host_native_f16, set_host_amd, set_host_max_wave,
+    set_host_rdna4, set_host_uses_native_f16,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
