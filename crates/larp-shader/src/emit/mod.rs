@@ -987,11 +987,88 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    lower::take_loop_barriers();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let hash = by_hash::hash(c);
+    let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+    let chosen = forms(c, native, p, st, io, res);
+    // A group of one console wave runs as the console runs it, with two console lanes to a host
+    // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
+    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
+    // barrier waits for another wave; on a host of 32-lane waves, a program whose lane pairs
+    // are refused is refused ([`paired_or_refused`]). A form that was tried and dropped does
+    // not count.
+    let kept = matches!(&chosen, Ok(shader)
+        if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
+    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, native, p));
+    LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
+    paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
+}
+
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    settled(
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: kept_text(format!(
+                "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+                 console wave run as two 32-lane host waves; lane pairs refused: {why}"
+            )),
+        }),
+        data_refusal,
+    )
+}
+
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+thread_local! {
+    static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1062,6 +1139,7 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    let mut paired_err: Option<(usize, &'static str)> = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -1071,6 +1149,7 @@ fn emit_forms(
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
+            paired_err = lane_pair_data_refusal(&paired);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
@@ -1280,17 +1359,17 @@ fn emit_forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return settled(original, paired_err);
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return settled(original, paired_err);
     }
     let p = ir::thread_edges(p, &edges)?;
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    match emit_program(c, native, &p, &st, &io, &res) {
+    let threaded = match emit_program(c, native, &p, &st, &io, &res) {
         // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
         // no translation)
         Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
@@ -1298,7 +1377,31 @@ fn emit_forms(
         }
         r => r,
     }
-    .map(|(shader, _)| shader)
+    .map(|(shader, _)| shader);
+    settled(threaded, paired_err)
+}
+
+fn lane_pair_data_refusal(
+    paired: &Result<(HostShader, Option<u32>), ShaderError>,
+) -> Option<(usize, &'static str)> {
+    match paired {
+        Err(ShaderError::Unsupported { offset, what }) if *what == lower::ONLY_DATA => {
+            Some((*offset, *what))
+        }
+        _ => None,
+    }
+}
+
+fn settled(
+    r: Result<HostShader, ShaderError>,
+    paired_err: Option<(usize, &'static str)>,
+) -> Result<HostShader, ShaderError> {
+    match (r, paired_err) {
+        (Err(ShaderError::Unsupported { .. }), Some((offset, what))) => {
+            Err(ShaderError::Unsupported { offset, what })
+        }
+        (r, _) => r,
+    }
 }
 
 #[cfg(test)]
@@ -1448,7 +1551,9 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or a group of one console wave that does: it is the one host wave, so each
+/// lane of a pair reads and writes its own addresses of the group memory in the console's
+/// order, and a group barrier, which all its threads reach together, is kept.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1605,7 +1710,14 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let lowered =
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts));
+    // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
+    let loop_barriers = lower::take_loop_barriers();
+    let l = lowered?;
+    if loop_barriers {
+        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
