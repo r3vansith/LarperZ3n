@@ -353,7 +353,8 @@ fn fast_fp_flags_for(is_amd: bool, ov: Option<u8>) -> u8 {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it. 128 hoist handles, 256 LICM, 512 guarded
-///   demand, 1024 Fast-FP (`FAST_FP`).
+///   demand, 1024 Fast-FP (`FAST_FP`), 2048 position-free value placement
+///   in compute shaders (`VALUES`). Default `4095` enables every pass.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
