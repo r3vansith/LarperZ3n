@@ -2684,16 +2684,14 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
-/// records' expiry, handle release, record init, owner band (the swap-in's
-/// count is taken by its replacement, `crate::mips`).
-#[cfg(feature = "diagnostics")]
+/// Mip streaming's decisions as they were. Eligibility is shared with the
+/// adaptive limits hook (`LARP_ADAPTIVE_MIP_LIMITS=1`). Diagnostics also follow
+/// add entry, lower caps, records' expiry, handle release, record init, owner
+/// band (the swap-in's count is taken by its replacement, `crate::mips`).
 static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// # Safety
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
-#[cfg(feature = "diagnostics")]
 unsafe fn mip_original<F: Copy>(i: usize) -> F {
     let at = MIP_COUNTS[i].load(Ordering::Acquire);
     // SAFETY: by the contract, a function pointer of type `F`.
@@ -2707,7 +2705,7 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
     use larp_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let queued = mips::queued(texinfo as usize);
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
@@ -2717,20 +2715,41 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// In place of `tex_mip_request_eligible_q(class, slot, job, target,
 /// force)`: the fifth argument is on the stack and is passed on there;
 /// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+extern "system" fn mip_eligible(class: u32, slot: u16, job: *const u32, target: u8, force: u8) -> u8 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let original: extern "system" fn(u32, u16, *const u32, u8, u8) -> u8 = unsafe { mip_original(0) };
+    let local;
+    let job = if force == 0
+        && let Some(scale) = larp_hle::mip_limits::scale()
+    {
+        // SAFETY: only reads the three initialized counters (+0x70, +0x74, +0x90)
+        // into a stack copy; the original job and limits remain untouched (#1296).
+        local = unsafe { eligibility_job(job, |n| scale.count(n)) };
+        local.as_ptr()
+    } else {
+        job
+    };
     let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
+    #[cfg(feature = "diagnostics")]
+    larp_hle::texevents::mips::eligible(class, slot, job as usize, target, force != 0, result != 0);
     result
+}
+
+/// # Safety
+/// The three counters of the job being filled are initialized and readable
+/// by the calling thread. No other job bytes need to be initialized.
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract, never job padding.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -2798,16 +2817,20 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
-/// Diagnostics builds: detours mip streaming's decisions and the stream
-/// records' life in the image at `base`, if it is a build we have them
-/// for, for the counts that follow each mip slot and the stream memory's
-/// state (`larp_gpu::texevents::mips`). Call before the title runs.
-#[cfg(feature = "diagnostics")]
+/// Install one eligibility detour for opt-in adaptive mip limits
+/// (`LARP_ADAPTIVE_MIP_LIMITS=1`, #1296) and/or diagnostics.
+/// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
+    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if !adaptive && !cfg!(feature = "diagnostics") {
+        return;
+    }
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
+        tracing::warn!("hook: no mip eligibility hook for this build, keeping native limits");
         return;
     };
+    #[cfg(feature = "diagnostics")]
     larp_hle::texevents::mips::hooked(larp_hle::texevents::mips::Globals {
         slots: base + m.slots,
         classes: base + m.classes,
@@ -2823,9 +2846,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
-    let detours: [(&str, &larp_game::hooks::Function, usize); 7] = [
+    let eligible = ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize);
+    #[cfg(not(feature = "diagnostics"))]
+    let detours = [eligible];
+    #[cfg(feature = "diagnostics")]
+    let detours = [
+        eligible,
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
-        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
         ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
         ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
         ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
@@ -2836,6 +2863,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+            Ok(()) if i == 0 && adaptive => {
+                larp_hle::mip_limits::enable();
+                tracing::info!("hook: adaptive mip limits enabled at title+{:#x} (LARP_ADAPTIVE_MIP_LIMITS=1)", f.rva);
+            }
+            Err(e) if i == 0 && adaptive => {
+                tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");
+            }
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }

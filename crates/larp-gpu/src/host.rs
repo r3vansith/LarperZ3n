@@ -7636,6 +7636,49 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
+        if crate::perf_flags::upload_on_direct() {
+            let mut exec_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(runs.len());
+            let mut closed_lists: Vec<Small> = Vec::with_capacity(runs.len());
+            let mut local = [0u64; 2 * COPY_CLASSES];
+            let built = unsafe {
+                (|| -> windows::core::Result<()> {
+                    for run in &mut runs {
+                        let Some((lease, list)) = self.small_list() else {
+                            fail(format_args!("no list for graphics-queue copies"));
+                        };
+                        crate::cardzones::layer(&list, true, "layer: copies on graphics");
+                        emit_run(&list, run, &mut local);
+                        crate::cardzones::layer_close(&list);
+                        list.Close()?;
+                        exec_lists.push(Some(list.cast()?));
+                        closed_lists.push((lease, list));
+                    }
+                    if !exec_lists.is_empty() {
+                        crate::submitzones::host(|| {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&exec_lists);
+                        });
+                    }
+                    Ok(())
+                })()
+            };
+            if let Err(e) = built {
+                fail(format_args!("copies could not be sent on the graphics queue ({e})"));
+            }
+            if !closed_lists.is_empty() {
+                self.card_sent(crate::queues::GRAPHICS);
+                let num_lists = closed_lists.len() as u64;
+                for small in closed_lists {
+                    keep_small(number, small, Vec::new());
+                }
+                for (idx, val) in local.into_iter().enumerate() {
+                    if val != 0 {
+                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                    }
+                }
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(num_lists, Ordering::Relaxed);
+            }
+            return;
+        }
         // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
         // can trigger 0x887A0006 device hangs on AMD Windows drivers (#2593);
         // order overlapping runs via separate ExecuteCommandLists submissions
@@ -7782,7 +7825,9 @@ impl Host {
             return;
         }
         crate::sparse::send(self);
-        self.copies_behind_tiles();
+        if !crate::perf_flags::upload_on_direct() {
+            self.copies_behind_tiles();
+        }
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose

@@ -32,6 +32,9 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Per 2 MiB chunk (`page / CHUNK_PAGES`): the asking that last found any
+    /// page of the chunk written, for [`crate::shadow::cold_skip`].
+    chunk_marks: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -48,6 +51,7 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    chunk_marks: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -342,6 +346,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
+        j.chunk_marks.insert(page / crate::shadow::cold_skip::CHUNK_PAGES, now);
     }
 }
 
@@ -402,16 +407,31 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, chunk_marks, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
             written.insert(page, now);
+            chunk_marks.insert(page / crate::shadow::cold_skip::CHUNK_PAGES, now);
         }
     }
     true
+}
+
+/// The chunk marks of byte range `[start, end)` for
+/// [`crate::shadow::cold_skip`]: `(chunk number, asking)` in chunk order.
+pub(crate) fn chunk_marks_for(start: usize, end: usize) -> Vec<(usize, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    use crate::shadow::cold_skip::CHUNK_PAGES;
+    let (first, last) = (start / PAGE, (end - 1) / PAGE);
+    let lo = first / CHUNK_PAGES;
+    let hi = last / CHUNK_PAGES + 1;
+    let j = journal_read();
+    j.chunk_marks.range(lo..hi).map(|(&c, &m)| (c, m)).collect()
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -511,17 +531,19 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, chunk_marks, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
             written.insert(page, now);
+            chunk_marks.insert(page / crate::shadow::cold_skip::CHUNK_PAGES, now);
         }
     }
     for page in guarded {
         written.insert(page, now);
+        chunk_marks.insert(page / crate::shadow::cold_skip::CHUNK_PAGES, now);
     }
     Some((
         now,

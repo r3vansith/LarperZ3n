@@ -35,6 +35,16 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// `LARP_UPLOAD_ON_DIRECT=0` restores the separate SDMA `copy_queue` for host
+/// buffer/piece uploads (on by default). On RDNA 4, routing uploads onto the
+/// `GRAPHICS` (DIRECT) queue eliminates cross-queue WDDM fence waits
+/// (`behind_copies` / `copies_behind_tiles`), matching `MrEikka/jaxe`.
+#[inline]
+pub(crate) fn upload_on_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_ON_DIRECT", "host buffer/piece uploads on GRAPHICS queue")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

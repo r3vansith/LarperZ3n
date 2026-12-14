@@ -691,15 +691,53 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// What a request fails with when the code that served it panicked (`E_UNEXPECTED`).
+const WORKER_PANICKED: HRESULT = 0x8000_FFFF_u32 as HRESULT;
+
+/// `f`'s answer, or [`WORKER_PANICKED`] where it panics: a worker that died with a job would leave
+/// the job running for good, its staging held, its status never written and its queue never closed
+/// (upstream larp #4371).
+fn or_failed<T>(what: &str, f: impl FnOnce() -> Result<T, HRESULT>) -> Result<T, HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        tracing::error!(what, "dstorage: a worker panicked; the request fails and the worker goes on");
+        Err(WORKER_PANICKED)
+    })
+}
+
+/// Opt-in `LARP_STORAGE_PRIORITY=below_normal` (or `1`/`low`): lowers DirectStorage
+/// decompression workers to `THREAD_PRIORITY_BELOW_NORMAL` so title render/recording
+/// threads preempt them during city streaming bursts (GimzzyLarp `70206f37`).
+/// Default keeps `THREAD_PRIORITY_NORMAL` on 6-core CPUs.
+#[cfg(windows)]
+fn storage_below_normal() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STORAGE_PRIORITY")
+            .or_else(|_| std::env::var("LARP_DSTORAGE_PRIORITY"))
+            .is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "low" | "below" | "below_normal" | "on" | "true"
+                )
+            });
+        tracing::info!(below_normal = on, "dstorage: worker priority (LARP_STORAGE_PRIORITY)");
+        on
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression
-    // at NORMAL priority so 6-core CPUs never starve world/animation streaming.
+    // SAFETY: pseudo-handle is valid for the current thread.
     unsafe {
+        let prio = if storage_below_normal() {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+        };
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            prio,
         );
     }
     let mut lanes = scheduler.lock();
@@ -710,7 +748,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let mut result = or_failed("serving a read", || execute(&job.request, job.into.as_ref()));
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -727,7 +765,13 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            let ok = result.is_ok();
+            if let Err(hr) = or_failed("landing a mip level", || {
+                larp_gpu::mips::landed(into, ok);
+                Ok(())
+            }) {
+                result = Err(hr);
+            }
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();

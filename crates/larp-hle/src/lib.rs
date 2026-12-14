@@ -77,6 +77,7 @@ pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;
 pub use larp_gpu::frame::draws_per_frame as frame_draws;
+pub use larp_gpu::frame::mip_limits;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
