@@ -23,13 +23,15 @@ use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
+            let _ = CACHE_DIR.set(dir);
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
@@ -238,6 +240,12 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
+        if let Some(dir) = CACHE_DIR.get()
+            && !crate::cache_space::admit(dir, 0)
+        {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return (converter.translate)(container);
+        }
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;

@@ -792,6 +792,9 @@ fn send(job: Job) -> bool {
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
+    if !crate::cache_space::admit(dir, blob.len()) {
+        return;
+    }
     let path = path_of(dir, name);
     if !replace && path.is_file() {
         return;

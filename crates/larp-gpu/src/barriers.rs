@@ -109,11 +109,17 @@ const SYNC_SPLIT: u32 = 0x8000_0000;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UAV: u32 = 0x4000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -396,6 +402,54 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Scoped `(sync, access)` pair for a texture resting in `layout`, avoiding
+/// full-GPU `(SYNC_ALL, ACCESS_COMMON)` drains on single-purpose layouts while
+/// staying strictly within D3D12 Enhanced Barriers layout compatibility rules
+/// (ported from Whiskey v0.1.2).
+fn layout_sync_access(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS => (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ),
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        LAYOUT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        LAYOUT_RESOLVE_SOURCE => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        LAYOUT_RESOLVE_DEST => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
+/// Resource-scoped post-upload barriers for subresources of `texture` that
+/// `bracket(texture, ACCESS_COPY_DEST)` skipped because they were already in a
+/// `COPY_DEST`-compatible layout (`COMMON`, `DIRECT_QUEUE_COMMON`, `COPY_DEST`).
+pub(crate) fn object_upload_sync(texture: &crate::resource::HostTexture) -> Vec<Texture> {
+    use windows::core::Interface;
+    let resource = texture.texture.as_raw();
+    let mut out = Vec::new();
+    for (sub, layout) in texture.layouts() {
+        if !holds(layout, ACCESS_COPY_DEST) {
+            continue;
+        }
+        let (sync_after, access_after) = if matches!(layout, LAYOUT_COPY_DEST | 23) {
+            (SYNC_COPY, ACCESS_COPY_DEST)
+        } else {
+            (SYNC_ALL_SHADING | SYNC_COPY, ACCESS_COMMON)
+        };
+        out.push(Texture {
+            sync: [SYNC_COPY, sync_after],
+            access: [ACCESS_COPY_DEST, access_after],
+            layout: [layout, layout],
+            resource,
+            sub,
+            flags: 0,
+        });
+    }
+    out
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -407,8 +461,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = layout_sync_access(layout);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },

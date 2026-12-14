@@ -148,7 +148,20 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Bucket a streaming burst by submission fence tag (`BY_FENCE`, ported from
+/// Whiskey v0.1.2). Producers can take the lock out of tag order, so popping
+/// completed keys from a `BTreeMap` avoids scanning and repartitioning the whole
+/// retired queue on every fence advance.
+static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn completed_batches<T>(map: &mut std::collections::BTreeMap<u64, Vec<T>>, finished: u64) -> Vec<Vec<T>> {
+    let mut ready = Vec::new();
+    while map.first_key_value().is_some_and(|(&tag, _)| tag <= finished) {
+        ready.push(map.pop_first().unwrap().1);
+    }
+    ready
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1152,14 +1165,17 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .entry(started)
+        .or_default()
+        .push(Retired(Box::new(object)));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free â€”
 /// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+type ReleaseEntry = (usize, Box<dyn std::any::Any + Send>);
+static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<ReleaseEntry>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1176,7 +1192,9 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     RETIRED_RELEASE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+        .entry(started)
+        .or_default()
+        .push((bytes, Box::new(object)));
 }
 
 /// Retire a release-only batch after in-flight submissions in a single lock acquisition.
@@ -1213,16 +1231,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    let done: Vec<Vec<Retired>> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+            completed_batches(&mut retired, finished)
         }
     };
     drop(done);
@@ -1231,18 +1245,23 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        let batches = completed_batches(&mut retired, finished);
+        if batches.is_empty() {
+            return;
+        }
+        let total: usize = batches.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for batch in batches {
+            flat.extend(batch);
+        }
+        flat
     };
     if release_done.is_empty() {
         return;
     }
     let batch_bytes = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold(0usize, |acc, (b, _)| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -1275,7 +1294,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
+            let entry: ReleaseEntry = (bytes, Box::new(object));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
@@ -1300,8 +1319,19 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
 pub(crate) fn retired_waiting() -> usize {
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    let retired: usize = RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(Vec::len)
+        .sum();
+    let release: usize = RETIRED_RELEASE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(Vec::len)
+        .sum();
+    retired + release
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -8043,6 +8073,7 @@ impl Host {
             let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
             to_copy.extend(there);
             back.extend(from);
+            back.extend(crate::barriers::object_upload_sync(&u.host));
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -14221,7 +14252,19 @@ impl Meter {
             crate::pipeline::rootsigs::report();
             uploadpool::second();
             crate::viewpass::line(frames);
-            crate::viewpass::catch_up_line(frames);
+            {
+                static CATCHUP_ACC: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+                let mut acc = CATCHUP_ACC.lock().unwrap_or_else(|e| e.into_inner());
+                let (since, total) = acc.get_or_insert_with(|| (std::time::Instant::now(), 0.0));
+                *total += frames;
+                if since.elapsed() >= std::time::Duration::from_secs(5) {
+                    let window_frames = *total;
+                    *since = std::time::Instant::now();
+                    *total = 0.0;
+                    drop(acc);
+                    crate::viewpass::catch_up_line(window_frames);
+                }
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

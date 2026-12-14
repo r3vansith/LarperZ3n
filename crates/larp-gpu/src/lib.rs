@@ -28,6 +28,7 @@ mod background;
 mod viewpass;
 mod barriers;
 mod byteviews;
+mod cache_space;
 mod pix;
 mod made;
 mod heaps;
