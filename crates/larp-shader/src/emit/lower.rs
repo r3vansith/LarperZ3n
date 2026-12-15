@@ -219,6 +219,10 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_for_binding(parts, false)
+}
+
+pub(super) fn lower_for_binding(parts: &Parts, relay_b: bool) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -235,7 +239,12 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        if relay_b {
+            lower.relay_b = true;
+            lower.mesh_plan = None;
+        }
+        match lower.run() {
             Ok(l) if shrunk < 2 && root_budget_guard() && root_overshoot(parts.native.stage, &l).is_some() => {
                 let over = root_overshoot(parts.native.stage, &l).unwrap_or(0);
                 if shrunk == 0 {
@@ -725,6 +734,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    relay_b: bool,
+    relay: Option<Box<super::relay::Relay>>,
     /// Mesh, `LARP_MESH_EXACT` on: where the program's own counts are ([`meshexact::plan`]),
     /// while it holds, and the counts once made.
     mesh_plan: Option<meshexact::Plan>,
@@ -3585,6 +3596,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            relay_b: false,
+            relay: None,
             mesh_plan,
             mesh_counts: None,
             no_barrier,
@@ -4433,6 +4446,15 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        if self.relay_b {
+            let relay = self
+                .relay
+                .take()
+                .ok_or_else(|| unsupported(0, "B relay missing at finish"))?;
+            relay
+                .lower_to_cs(&mut self.s)
+                .map_err(|why| unsupported(0, why))?;
         }
         // (a console wave as two host waves that meet in a loop each lane leaves on its own:
         // [`take_loop_barriers`])
@@ -7445,6 +7467,14 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
+        }
+        if self.relay_b {
+            if self.mesh_plan.is_some() || self.mesh_counts.is_some() || self.x.mesh_stride != 128 || self.relay.is_some() {
+                return Err("B producer counts must be fixed");
+            }
+            let flat = self.mesh_thread();
+            self.relay = Some(Box::new(super::relay::Relay::begin(&mut self.s, flat)?));
+            return Ok(());
         }
         // `LARP_MESH_EXACT` on (the default) with a plan: the call and the culls at the plan's block exit,
         // with the program's own counts (`mesh_counts_at`).
@@ -17194,6 +17224,15 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            if self.relay_b {
+                if !mesh || primitive || guard.is_some() || b != 43 {
+                    return Err("B vertex guard changed");
+                }
+                let lane = self.mesh_thread();
+                let relay = self.relay.as_mut().ok_or("B relay missing at vertex")?;
+                relay.take(&mut self.s, self.cur, lane, id, col, x)?;
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -17267,9 +17306,14 @@ impl<'a> Lower<'a> {
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.relay_b {
+            let relay = self.relay.as_mut().ok_or("B relay missing at index")?;
+            relay.indices(&mut self.s, c, flat, [args[1], args[2], args[3]])?;
+        } else {
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }

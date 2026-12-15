@@ -114,6 +114,7 @@ mod lower;
 mod made;
 mod own_bits;
 mod rect;
+mod relay;
 mod sampler;
 mod shader;
 mod threading;
@@ -1777,6 +1778,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_for_binding(c, native, p, st, io, res, false)
+}
+
+fn emit_for_binding(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    relay_b: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1858,8 +1871,13 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let lowered =
-        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts));
+    let lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        if relay_b {
+            lower::lower_for_binding(&parts, true)
+        } else {
+            lower::lower(&parts)
+        }
+    });
     // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
     let loop_barriers = lower::take_loop_barriers();
     let l = lowered?;
@@ -2046,6 +2064,103 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// Translate the pinned RDNA 4 reticle mesh producer into a non-mesh compute
+/// shader and vertex shader consumer (RET-B; credit: Guru#3934). Never put
+/// either result under the ordinary shader/PSO identity.
+pub fn translate_reticle_b(container: &[u8]) -> Result<(HostShader, Vec<u8>), ShaderError> {
+    let refuse = |what| ShaderError::Unsupported { offset: 0, what };
+    if !host_is_amd() || !lower::host_runs_wave64() || host_uses_wave32() {
+        return Err(refuse("B producer requires verified AMD Wave64"));
+    }
+    if container.len() != 9608
+        || blake3::hash(container).to_hex().as_str()
+            != "4cc64e0e379e2541432f68d50c56d5f117aaef7989bd48bb69ac40837540bc39"
+    {
+        return Err(refuse("not the pinned B producer"));
+    }
+    let c = Container::parse(container)?;
+    let n = translated_program(&c)?;
+    if n.stage != HwStage::Ms
+        || !n.wave64
+        || n.vgprs != 71
+        || n.code.len() != 9024
+        || n.used.len() != 13
+        || by_hash::rule(&c).is_some()
+        || by_hash::stripped_gone(&c)
+    {
+        return Err(refuse("B producer stage or structural rules changed"));
+    }
+    let p = crate::spill::build(&n)?;
+    structure::without_live_quads(|| {
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st))?;
+        let i = io::raise(&p, &n)?;
+        if p.blocks.len() != 45
+            || i.exports.len() != 16
+            || !st.left.is_empty()
+            || !st.leaks.is_empty()
+            || !st.revived.is_empty()
+            || !st.wide.is_empty()
+        {
+            return Err(refuse("B lane graph changed"));
+        }
+        // Empty position, two conditional primitive writes, one complete export block.
+        for (k, e) in i.exports.iter().enumerate() {
+            let expected = match k {
+                0 => (39, 2),
+                1 => (39, 3),
+                2 => (41, 9),
+                _ => (43, k - 3),
+            };
+            if e.site != expected
+                || e.compressed
+                || st.guards[e.site.0][e.site.1].is_some()
+                || (matches!(k, 1 | 2) != (e.target == io::Target::Primitive))
+                || (k == 0
+                    && (e.target != io::Target::Position(0)
+                        || e.values.iter().any(Option::is_some)))
+            {
+                return Err(refuse("B vertex or primitive export changed"));
+            }
+        }
+        lower::take_needs();
+        lower::take_live_quads();
+        let _rules = by_hash::enter(by_hash::rules(&c));
+        let _hash = by_hash::enter_hash(by_hash::hash(&c));
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(&c));
+        let (mut host, wave) = with_promote_cbvs_disabled(|| {
+            ir::with_gone(false, || emit_for_binding(&c, &n, &p, &st, &i, &res, true))
+        })?;
+        let mut srvs = host.root_srvs.clone();
+        srvs.sort_unstable();
+        if wave != Some(64)
+            || host.stage != HwStage::Ms
+            || host.root_uavs != [247]
+            || !host.root_cbvs.is_empty()
+            || srvs != [3, 252, 253]
+            || host.user_data_dwords() != 12
+            || host.user_data.len() != 2
+            || !host.samplers.is_empty()
+            || !host.static_samplers.is_empty()
+            || host.user_data.iter().any(|u| {
+                u.root != crate::RootType::Table
+                    || u.dword != 0
+                    || !matches!((u.index, u.slot), (8, 0) | (9, 1))
+            })
+            || !host.root_indexed_views.is_empty()
+        {
+            return Err(refuse("unqualified B binding ABI"));
+        }
+        host.stage = HwStage::Cs;
+        let mut link = relay::shape();
+        for el in &mut link {
+            el.usage = (1 << el.cols) - 1;
+        }
+        let vs = relay::consumer(link).map_err(refuse)?;
+        Ok((host, vs))
+    })
 }
 
 #[cfg(test)]

@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+mod ret_b;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -532,6 +534,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    // Live RET-B scratch bytes in this recording. Nonzero retains dynamic leases until reset.
+    ret_b_bytes: u64,
     hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -1125,6 +1129,9 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        if self.ret_b_bytes != 0 {
+            return;
+        }
         self.memo.clear();
         self.ia.forget();
         self.input_vertex = None;
@@ -3034,6 +3041,7 @@ impl State {
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
         let State {
+            ret_b_bytes,
             hud_radar_group,
             pipeline,
             heaps,
@@ -3115,6 +3123,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        *ret_b_bytes = 0;
         *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
@@ -3283,6 +3292,16 @@ impl State {
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
         Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+    }
+
+    /// Like [`Self::upload_view`], returning `(buffer, offset, left)` for RET-B.
+    fn upload_buffer_view(
+        &mut self,
+        list: &HostList,
+        address: u64,
+    ) -> Option<(ID3D12Resource, u64, u64)> {
+        let (buffer, offset, _, left) = self.upload_view(list, address)?;
+        Some((buffer, offset, left))
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -6248,7 +6267,7 @@ impl State {
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, ret_b_direct: bool) {
         if emptywork::skip(emptywork::MESH, x == 0) {
             return;
         }
@@ -6293,6 +6312,8 @@ impl State {
         } else {
             false
         };
+        // Normal successful draws never enter RET-B; only refused direct RDNA 4 reticle draws do.
+        let ran = ran || (ret_b_direct && self.ret_b_missing(list, x));
         self.queried(list, ran);
         if !ran {
             list.draw_counts.dropped();

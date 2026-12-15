@@ -2458,6 +2458,19 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
+    /// Retain the direct/indirect distinction before `with_state` borrows the state mutably.
+    fn ret_b_direct(this: This) -> bool {
+        if this.is_null() {
+            return false;
+        }
+        // SAFETY: called only by our list's two direct mesh entry points.
+        let cmd = unsafe { &*this.cast::<super::List>() };
+        cmd.kind == 0
+            && cmd.earlier.is_empty()
+            && cmd.gate.is_empty()
+            && !cmd.taken.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
@@ -2469,7 +2482,8 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        let direct = y == 1 && z == 1 && ret_b_direct(this);
+        with_state(this, |list, s| s.dispatch_mesh(list, x, direct));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2490,7 +2504,8 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        let direct = _flags == 0 && _payload == 0 && ret_b_direct(this);
+        with_state(this, |list, s| s.dispatch_mesh(list, x, direct));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,

@@ -5,6 +5,8 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+pub(crate) mod ret_b;
+
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, OnceLock};
 

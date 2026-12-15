@@ -12764,6 +12764,23 @@ impl HostList {
         deferred.bound_pipelines.insert(pso_id)
     }
 
+    /// Keeps two COM objects alive for the lifetime of this command list under one lock.
+    pub(crate) fn keep_pair(&self, a: &impl Interface, b: &impl Interface) {
+        let a_id = a.as_raw() as usize;
+        let b_id = b.as_raw() as usize;
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(a_id)
+            && let Ok(object) = a.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        if deferred.kept_ids.insert(b_id)
+            && let Ok(object) = b.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
@@ -15661,6 +15678,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Whether the host GPU adapter is an AMD RDNA 4 (RX 9000) GPU.
+    pub(crate) fn is_rdna4(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x1002 && larp_shader::emit::rdna4_device(d.DeviceId))
     }
 
     /// The host adapter's PCI `(VendorId, DeviceId)`, if available.
