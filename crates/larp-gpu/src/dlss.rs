@@ -331,6 +331,7 @@ pub fn external_active() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::indirect::forget_title_size();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -357,7 +358,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let size = (side(width), side(height));
+    crate::indirect::note_title_size(size, (width, height));
+    size
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1995,6 +1998,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    depth_state: read(
+                        desc,
+                        0x48 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
+                    vectors_state: read(
+                        desc,
+                        0x78 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
                     render,
                     upscale,
                     vectors_scale: scale,

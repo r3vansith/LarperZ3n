@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub mod mip_limits;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -249,6 +251,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        mip_limits::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -283,4 +286,16 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+/// Last 1-second mean draws per frame, published by the host frame meter for
+/// `LARP_SUBRENDER_LPT_MIN_DRAWS`.
+static DRAWS_PER_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn set_draws_per_frame(draws: u32) {
+    DRAWS_PER_FRAME.store(draws, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn draws_per_frame() -> u32 {
+    DRAWS_PER_FRAME.load(std::sync::atomic::Ordering::Relaxed)
 }

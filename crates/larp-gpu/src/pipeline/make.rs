@@ -42,6 +42,11 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
+    /// Cached pointer to the `HostPipeline` inside `self.made`, published once
+    /// both `made` is `Some(HostPipeline)` and `asked` has been recorded. Keeps
+    /// [`ready`] to a single Acquire load without touching `OnceLock` or `asked`
+    /// (vodka-amd 3b43477cd).
+    fast_ready: std::sync::atomic::AtomicPtr<HostPipeline>,
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
@@ -78,6 +83,7 @@ impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
+            fast_ready: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -97,6 +103,7 @@ impl Pending {
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
+            fast_ready: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -123,7 +130,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    fn make(&self, worker_pending: Option<&Arc<Pending>>) {
         if self.made.get().is_some() {
             return;
         }
@@ -141,10 +148,17 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            let first_refusal = self.made.set(None).is_ok();
+            {
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+            }
+            if first_refusal
+                && let Some(pending) = worker_pending
+            {
+                ret_b_worker(pending, why);
+            }
             return;
         }
         let host = || match &self.base {
@@ -519,7 +533,20 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
+#[inline(always)]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let ptr = p.fast_ready.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` is published only after `p.made` holds
+        // `Some(HostPipeline)` inside `p` (whose heap address is pinned
+        // by `Arc<Pending>`), so the reference is valid for the borrow of `p`.
+        return Some(unsafe { &*ptr });
+    }
+    ready_slow(p)
+}
+
+#[cold]
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -569,7 +596,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    if let Some(hp) = p.made.get()?.as_ref() {
+        p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), Ordering::Release);
+        return Some(hp);
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1037,7 +1068,7 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    super::blobs::in_play(|| p.make(None));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1265,6 +1296,13 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// With pipelines waiting and none made for this long, the title is held for them no more
+/// (`iceboerg 4.7.3`, larp-amd issues 1142/1140).
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+
+/// None was made for [`HOLD_STUCK`] with some waiting, and none has been since.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1286,10 +1324,17 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    if WAITING.load(Ordering::Relaxed) > 0 {
+        tracing::warn!(
+            still_waiting = WAITING.load(Ordering::Relaxed),
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting that are not being made (said by the progress thread); the title goes on without them"
+        );
+    }
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1325,8 +1370,31 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
+        let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let finished_now = FINISHED.load(Ordering::Relaxed);
+            let all_waiting = WAITING.load(Ordering::Relaxed);
+            if finished_now != still.0 || all_waiting == 0 {
+                still = (finished_now, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
+            } else if !STUCK.load(Ordering::Relaxed) && still.1.elapsed() >= HOLD_STUCK {
+                tracing::warn!(
+                    waiting = all_waiting,
+                    s = HOLD_STUCK.as_secs(),
+                    held = HOLD.load(Ordering::Relaxed),
+                    "pipelines: none was made for this long with these still waiting; the title is held for them no more (a draw with one of them is left out until it is made)"
+                );
+                STUCK.store(true, Ordering::Relaxed);
+                HOLD.store(false, Ordering::Relaxed);
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+            if STUCK.load(Ordering::Relaxed) {
+                continue;
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1598,7 +1666,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(Some(p));
         }
         return;
     }
@@ -1829,7 +1897,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // If the compiler crashes in here this thread never
                 // returns: `lost` accounts for what follows for it.
                 let _compile = Compile::begin(slot, &p);
-                p.make();
+                p.make(Some(&p));
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
@@ -1934,8 +2002,12 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
 
 /// The other mesh program such records stopped at (larp-amd #68 on an RX 9070 XT,
-/// play log 17). Fewer reports: left out only when `LARP_AMD_LEAVE_OUT` names it.
+/// play log 17; also hospital scene 0x887A0005). Left out by default on AMD;
+/// RET-B replaces its two reticle pipelines safely on RDNA 4.
 const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// The draw a player's card hung at in a story mission's dive.
+const AMD_DIVE: &str = "d36148c34da53e8c";
 
 /// Whether an AMD card's PCI device id is an RX 9000 card (RDNA 4: Navi 48
 /// 0x7550, Navi 44 0x7590), by the id and not by its driver.
@@ -1944,26 +2016,30 @@ fn amd_rx9000(device_id: u32) -> bool {
 }
 
 /// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
-/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off`
-/// (or `0`, `none`), none; else a list of `default`, `on` (or `1`: that
-/// program on any AMD card, an RX 7000 too) and 16-digit hashes, as
-/// `default,4cc64e0e379e2541`. A list without `default` replaces it.
-fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+/// `default`, [`AMD_MESH_RX9000`], [`AMD_MESH_ASKED`], and [`AMD_DIVE`] on AMD;
+/// `off` (or `0`, `none`), none; else a list of `default`, `on` (or `1`) and
+/// 16-digit hashes. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>, _rx9000: bool) -> Vec<String> {
     let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
     if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
         return Vec::new();
     }
     let mut list = Vec::new();
     for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
-        let add = match token.as_str() {
-            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
-            "default" => continue,
-            "on" | "1" => AMD_MESH_RX9000.to_owned(),
-            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+        let adds: Vec<String> = match token.as_str() {
+            "default" => vec![
+                AMD_MESH_RX9000.to_owned(),
+                AMD_MESH_ASKED.to_owned(),
+                AMD_DIVE.to_owned(),
+            ],
+            "on" | "1" => vec![AMD_MESH_RX9000.to_owned()],
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => vec![token],
             _ => continue,
         };
-        if !list.contains(&add) {
-            list.push(add);
+        for add in adds {
+            if !list.contains(&add) {
+                list.push(add);
+            }
         }
     }
     list
@@ -2038,6 +2114,145 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
+}
+
+// RET-B: memory-only non-mesh alternative for RDNA 4 weapon reticles (credit: Guru#3934).
+// Pending::made stays Some(None): neither profile is ever permission to dispatch the native MS.
+const RET_B_MESH: &str = "4cc64e0e379e2541432f68d50c56d5f117aaef7989bd48bb69ac40837540bc39";
+const RET_B_KEYS: [(&str, &str); 2] = [
+    (
+        "72e1239a2ae1e2d154d70f61968d01a4",
+        "bf445eb3943fccf8d8e0e0e04d6c0b6af34999a7fc976119ce74e37e352bf4aa",
+    ),
+    (
+        "ece0eb43e4bfacb0961ac6859b9b097b",
+        "c4c920f5e1b3aed6886f7a1b769830a47f1da4b9655565d702aab1a4cdd458f0",
+    ),
+];
+type RetBHost = super::host::ret_b::RetBHost;
+struct RetBMember {
+    pending: Arc<Pending>,
+    bundle: Arc<RetBHost>,
+}
+static RET_B_MEMBERS: [OnceLock<RetBMember>; 2] = [const { OnceLock::new() }; 2];
+static RET_B_CLAIM: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static RET_B_BROKEN: AtomicBool = AtomicBool::new(false);
+static RET_B_EPOCH: OnceLock<u64> = OnceLock::new();
+
+fn ret_b_enabled() -> bool {
+    let switch = std::env::var_os("LARP_ASTRA_RETICLE_RELAY")
+        .or_else(|| std::env::var_os("JAXE_ASTRA_RETICLE_RELAY"));
+    let relay_on = match switch.as_deref().and_then(|v| v.to_str()).map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => {
+            false
+        }
+        // On by default on AMD RDNA 4 (and when explicitly set to 1/on/true).
+        _ => true,
+    };
+    let amd = std::env::var_os("LARP_AMD_LEAVE_OUT")
+        .or_else(|| std::env::var_os("JAXE_AMD_LEAVE_OUT"));
+    let amd_default = amd.is_none()
+        || amd
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("default"));
+    relay_on && amd_default
+}
+
+fn ret_b_profile(key: &str) -> Option<usize> {
+    RET_B_KEYS.iter().position(|entry| entry.0 == key)
+}
+
+fn ret_b_worker(p: &Arc<Pending>, reason: &str) {
+    let Some(index) = ret_b_profile(&p.key) else {
+        return;
+    };
+    if !ret_b_enabled() {
+        return;
+    }
+    if let Err(why) = ret_b_compile(p, reason, index) {
+        tracing::warn!(
+            pipeline = %p.key,
+            why,
+            "RET-B: no alternate on this worker; native exclusion retained"
+        );
+    }
+}
+
+fn ret_b_compile(p: &Arc<Pending>, reason: &str, index: usize) -> Result<(), &'static str> {
+    if RET_B_BROKEN.load(Ordering::Acquire) {
+        return Err("alternate marked unavailable");
+    }
+    if !matches!(p.made.get(), Some(None))
+        || p.base.is_some()
+        || p.shaders.len() != 2
+        || reason != amd_leave_out_why(AMD_MESH_ASKED)
+        || super::skipped_shader(&p.shaders).is_some()
+        || amd_glass_left_out(&p.shaders)
+        || p.shaders.iter().any(|s| leave_out().contains(&s.hash))
+        || amd_leave_out() != amd_leave_out_list(None, true).as_slice()
+    {
+        return Err("not a sole default AMD omission");
+    }
+    let host = crate::host::host().ok_or("no current host")?;
+    if crate::host::on_wine() || !host.is_amd() || !host.is_rdna4() {
+        return Err("wrong hardware scope");
+    }
+    let g = p.graphics.as_deref().ok_or("missing original graphics state")?;
+    let (key, ps) = RET_B_KEYS[index];
+    if key_of(p.shaders.iter().map(|s| (s.stage, s.hash.as_str())), Some(g)) != key
+        || ![("mesh", RET_B_MESH), ("pixel", ps)]
+            .iter()
+            .all(|&(stage, hash)| {
+                p.shaders.iter().any(|s| {
+                    s.stage == stage
+                        && s.hash == &hash[..16]
+                        && blake3::hash(&s.container).to_hex().as_str() == hash
+                })
+            })
+    {
+        return Err("shader bytes or complete graphics identity mismatch");
+    }
+    if RET_B_CLAIM[index].swap(true, Ordering::AcqRel) {
+        return Err("duplicate compile");
+    }
+    let Some(bundle) = RetBHost::new(key, &p.shaders, g) else {
+        RET_B_BROKEN.store(true, Ordering::Release);
+        return Err("alternate construction refused");
+    };
+    if RET_B_BROKEN.load(Ordering::Acquire) {
+        return Err("alternate marked unavailable");
+    }
+    let member = RetBMember {
+        pending: Arc::clone(p),
+        bundle: Arc::new(bundle),
+    };
+    RET_B_MEMBERS[index]
+        .set(member)
+        .map_err(|_| "duplicate bundle")?;
+    tracing::info!(
+        pipeline = %p.key,
+        "RET-B: non-mesh reticle bundle built; native exclusion retained"
+    );
+    if RET_B_MEMBERS.iter().all(|c| c.get().is_some())
+        && RET_B_EPOCH.set(crate::frame::current()).is_ok()
+    {
+        tracing::info!("RET-B: both visible and mask reticle alternatives ready from the next frame");
+    }
+    Ok(())
+}
+
+/// Nonblocking lookup for a ready RET-B replacement bundle.
+pub(super) fn ret_b_ready(p: &Arc<Pending>) -> Option<Arc<RetBHost>> {
+    let epoch = *RET_B_EPOCH.get()?;
+    if crate::frame::current() <= epoch
+        || RET_B_BROKEN.load(Ordering::Acquire)
+        || !matches!(p.made.get(), Some(None))
+    {
+        return None;
+    }
+    let member = RET_B_MEMBERS[ret_b_profile(&p.key)?].get()?;
+    Arc::ptr_eq(&member.pending, p).then(|| Arc::clone(&member.bundle))
 }
 
 /// Compiler crashes and hangs recorded by the runtime guard, one per line

@@ -290,6 +290,23 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue (`larpcity/larp#6200`).
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Queued bytes from which an announcement dispatches them to the copy queue
+/// ahead of the next submission (`crate::host::heap_early`).
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
+    if early_due(bytes) {
+        send();
+    }
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -301,7 +318,15 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[inline(always)]
 fn count(at: usize, n: u64) {
+    // `COUNTS` is read only by `line()` for `tracing::debug!`. Skipping the
+    // global `lock xadd` when debug logging is off avoids cross-core cache-line
+    // bouncing and serializing PCIe write-combining drains (vodka-amd 5b11709be).
+    #[cfg(not(test))]
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
@@ -361,6 +386,7 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len });
+            QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
@@ -373,6 +399,7 @@ impl Feed {
             _ => take(from, data, to - from),
         }
         self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len });
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -505,6 +532,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         writing[generation].fetch_add(1, Ordering::AcqRel);
                         let (at, len) = ((a - start) as u64, (b - a) as u64);
                         s.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at, len });
+                        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
                         pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
                         n += 1;
                         i += 1;
@@ -537,6 +565,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
             }
         }
     }
+    try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
     true
 }
 
@@ -842,7 +871,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -889,6 +921,28 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     feed().cards_own = joined;
+}
+
+/// Frame heaps 4 and 5 are GPU-written. Until the first flip publishes their
+/// ranges, a nonempty read must use the card's copy of the fed heap.
+pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if !CARDS_OWN_ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    cards_own_mine(|own| touches_card_ranges(at, len, own.unwrap_or_default()))
+}
+
+fn touches_card_ranges(at: u64, len: u64, ranges: &[(usize, usize)]) -> bool {
+    let (Ok(from), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else {
+        return true;
+    };
+    let Some(to) = from.checked_add(len) else {
+        return true;
+    };
+    ranges.is_empty() || ranges.iter().any(|&(a, b)| a < to && b > from)
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1923,6 +1977,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let mut feed = feed();
         let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
@@ -1954,6 +2009,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         let mut feed = feed();
         let Some(heap) = &feed.heap else { return };
         let buffer = heap.shadow.buffer.clone();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
@@ -1975,6 +2031,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
+            upload: None,
             offset: q.offset,
             at: q.at,
             len: q.len,
@@ -1987,5 +2044,19 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod early_feed_tests {
+    use super::*;
+
+    #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
+        assert!(25_000_000 / EARLY_BYTES >= 8);
     }
 }

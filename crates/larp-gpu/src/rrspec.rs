@@ -63,10 +63,35 @@ void larp_rr_hit(uint3 id : SV_DispatchThreadID)
         return;
     uint2 at = min(uint2((float2(id.xy) + 0.5) * scale), last);
     float t = hit_in[at].x;
-    // The title's miss is -1; ray reconstruction's sky is FP16's largest (NaN fails the test too).
-    hit_out[id.xy] = t > 0.0 ? min(t, 65504.0) : 65504.0;
+    // The title's miss is -1; ray reconstruction's sky is FP16's largest (NaN/+Inf fail the test too).
+    hit_out[id.xy] = (isfinite(t) && t > 0.0) ? min(t, 65504.0) : 65504.0;
 }
 "#;
+
+/// Specular hit distance output format (`LARP_RR_HIT_FP16=0` reverts from R16F to R32F).
+/// Matches the 65504.0 FP16 sky ceiling at half the VRAM and bandwidth of R32F (Darner PR #1062).
+fn parse_hit_fp16(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+fn output_format() -> DXGI_FORMAT {
+    static FMT: OnceLock<DXGI_FORMAT> = OnceLock::new();
+    *FMT.get_or_init(|| {
+        let fp16 = parse_hit_fp16(std::env::var("LARP_RR_HIT_FP16").ok().as_deref());
+        tracing::info!(
+            format = if fp16 { "R16_FLOAT" } else { "R32_FLOAT" },
+            "LARP_RR_SPECULAR: hit distance output format (LARP_RR_HIT_FP16)"
+        );
+        if fp16 {
+            DXGI_FORMAT_R16_FLOAT
+        } else {
+            DXGI_FORMAT_R32_FLOAT
+        }
+    })
+}
 
 fn source() -> String {
     format!("#define LARP_RR_HIT_ROOT \"{ROOT}\"\n{SOURCE}")
@@ -380,6 +405,7 @@ fn make_on(
         size[0] as f32 / gbuffer[0].max(1) as f32,
         size[1] as f32 / gbuffer[1].max(1) as f32,
     ];
+    let out_fmt = output_format();
     let output = {
         let mut slot = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
         match slot.as_ref().filter(|o| o.size == render) {
@@ -387,7 +413,7 @@ fn make_on(
             None => {
                 let made = Arc::new(Output {
                     size: render,
-                    texture: crate::rrdecode::output(device, render, DXGI_FORMAT_R32_FLOAT)?,
+                    texture: crate::rrdecode::output(device, render, out_fmt)?,
                 });
                 // The old one goes once the lists that named it have run.
                 *slot = Some(made.clone());
@@ -443,7 +469,7 @@ fn make_on(
         };
         device.CreateShaderResourceView(Some(input), Some(&srv), cpu);
         let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT,
+            Format: out_fmt,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_UAV {
@@ -483,6 +509,8 @@ mod tests {
         assert!(parse(Some("hitdist")) && parse(Some(" HitDist ")) && parse(Some("1")));
         assert!(parse(None) && parse(Some("")));
         assert!(!parse(Some("0")) && !parse(Some("off")) && !parse(Some("mvec")));
+        assert!(parse_hit_fp16(None) && parse_hit_fp16(Some("1")) && !parse_hit_fp16(Some("0")) && !parse_hit_fp16(Some("off")));
+        assert!(source().contains("isfinite(t) && t > 0.0"));
     }
 
     #[test]

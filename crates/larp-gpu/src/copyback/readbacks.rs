@@ -28,7 +28,7 @@
 //! ahead of the next submission ([`closing`]).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
@@ -74,6 +74,9 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// An upload went up with no settled snapshot: the next close sends
+    /// the object again whatever it finds (`dlih 1.4.2`).
+    resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -101,6 +104,60 @@ pub(crate) struct Readback {
 const FOUND: usize = 4;
 
 impl Readback {
+    fn finish_upload(&self, hash: [u8; 32]) {
+        *self.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
+        self.seq.fetch_add(2, Ordering::Release);
+    }
+
+    /// One try at the upload's snapshot: with `seq` even, `out` filled
+    /// through `read` and its hash published under `self.hash` if `seq`
+    /// has not moved since. False if a landing was writing or ran meanwhile.
+    fn try_snapshot(&self, out: &mut [u8], read: &mut impl FnMut(&mut [u8])) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq % 2 != 0 {
+            return false;
+        }
+        read(out);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let hash = *blake3::hash(out).as_bytes();
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != seq {
+            return false;
+        }
+        *slot = Some(hash);
+        self.seq.fetch_add(2, Ordering::Release);
+        true
+    }
+
+    /// Fills `out` with title memory through `read` and publishes its hash
+    /// as one snapshot under the `seq` seqlock (`dlih 1.4.2`).
+    fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+        const TRIES: usize = 8;
+        const YIELDS: usize = 1000;
+        for _ in 0..TRIES {
+            if self.try_snapshot(out, &mut read) {
+                return;
+            }
+            add(UPLOAD_RETRIED, 1);
+            std::thread::yield_now();
+        }
+        add(UPLOAD_EXHAUSTED, 1);
+        once!("a readback object's upload met a landing at every try (counted in the frame-rate lines)");
+        for _ in 0..YIELDS {
+            if self.seq.load(Ordering::Acquire) % 2 == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if self.try_snapshot(out, &mut read) {
+            return;
+        }
+        add(UPLOAD_UNSETTLED, 1);
+        self.resend.store(true, Ordering::Release);
+        read(out);
+        self.finish_upload(*blake3::hash(out).as_bytes());
+    }
+
     fn lock_alive(&self) -> std::sync::MutexGuard<'_, bool> {
         self.alive.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -204,7 +261,12 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+/// Uploads' snapshots (`dlih 1.4.2`): retried, exhausted, unsettled, resent on close.
+const UPLOAD_RETRIED: usize = 41;
+const UPLOAD_EXHAUSTED: usize = 42;
+const UPLOAD_UNSETTLED: usize = 43;
+const UPLOAD_RESENT: usize = 44;
+const N: usize = 45;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -236,6 +298,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -527,7 +590,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
-        rb.seq.fetch_add(1, Relaxed);
+        rb.seq.fetch_add(1, Ordering::Release);
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;
@@ -541,7 +604,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
-        rb.seq.fetch_add(1, Relaxed);
+        rb.seq.fetch_add(1, Ordering::Release);
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -550,11 +613,16 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(*blake3::hash(bytes).as_bytes());
-    rb.seq.fetch_add(2, Relaxed);
+/// The object's title memory goes up to its card copy (`crate::shadow`'s
+/// uploads): `out` (the object's length) is given the bytes to send, which
+/// are what the layer left on the card (`dlih 1.4.2`).
+pub(crate) fn upload_snapshot(rb: &Readback, out: &mut [u8]) {
+    rb.snapshot_upload(out, |out| {
+        // A page not readable reads as zeros.
+        if !crate::host::read_title(rb.start as *const u8, out) {
+            out.fill(0);
+        }
+    });
 }
 
 // ----- The title's locks -----
@@ -611,24 +679,34 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    let seq = rb.seq.load(Relaxed);
+    let resend = rb.resend.swap(false, Ordering::AcqRel);
+    let seq = rb.seq.load(Ordering::Acquire);
     let now = if seq % 2 == 0 { title_hash(rb) } else { None };
-    let Some(now) = now.filter(|_| rb.seq.load(Relaxed) == seq) else {
-        add(CLOSE_NOT_JUDGED, 1);
-        return;
-    };
-    if *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) == Some(now) {
-        add(CLOSE_UNCHANGED, 1);
-        return;
+    let judged = now.and_then(|h| {
+        let same = *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) == Some(h);
+        (rb.seq.load(Ordering::Acquire) == seq).then_some(same)
+    });
+    match judged {
+        None if !resend => {
+            add(CLOSE_NOT_JUDGED, 1);
+            return;
+        }
+        Some(true) if !resend => {
+            add(CLOSE_UNCHANGED, 1);
+            return;
+        }
+        Some(false) => {
+            add(CPU_WRITES, 1);
+            add(CPU_WRITE_BYTES, rb.len as u64);
+            #[cfg(feature = "diagnostics")]
+            rb.cpu_writes.fetch_add(1, Relaxed);
+            if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                add(CPU_WRITES_IN_AIR, 1);
+            }
+        }
+        _ => add(UPLOAD_RESENT, 1),
     }
-    add(CPU_WRITES, 1);
-    add(CPU_WRITE_BYTES, rb.len as u64);
-    #[cfg(feature = "diagnostics")]
-    rb.cpu_writes.fetch_add(1, Relaxed);
-    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        add(CPU_WRITES_IN_AIR, 1);
-    }
-    if !crate::shadow::readback_written(rb.start as u64) {
+    if !crate::shadow::readback_written(rb.start as u64) && !resend {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }
@@ -793,7 +871,8 @@ pub(super) fn report(frames: f64) {
          wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
          layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
          air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
-         start {} read locks, {} with a copy in the air, {} CPU writes found",
+         start {} read locks, {} with a copy in the air, {} CPU writes found; upload snapshot retried {} (a landing \
+         meanwhile), exhausted {}, unsettled {}, sent again at a close {}",
         per(READ_CURRENT)
             + per(READ_IN_AIR)
             + per(READ_IN_AIR + 1)
@@ -818,6 +897,10 @@ pub(super) fn report(frames: f64) {
         (READ_CURRENT..=READ_NEVER).map(|i| ever[i]).sum::<u64>(),
         (READ_IN_AIR..=READ_NOTHING).map(|i| ever[i]).sum::<u64>(),
         ever[CPU_WRITES],
+        ever[UPLOAD_RETRIED],
+        ever[UPLOAD_EXHAUSTED],
+        ever[UPLOAD_UNSETTLED],
+        ever[UPLOAD_RESENT],
     );
     for ((coherent, len), g) in &groups {
         tracing::debug!(

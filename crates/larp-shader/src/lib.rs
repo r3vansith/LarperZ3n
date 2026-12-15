@@ -24,6 +24,26 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// Pipeline workers catch translation panics and reuse the thread. Restore
+/// each temporary mode on unwind too, before another shader can inherit it.
+pub(crate) fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
@@ -50,12 +70,19 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
+        include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/vodka_amd.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
+        include_str!("emit/by_hash/fog_tile_guard.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/halves.rs"),
@@ -63,11 +90,15 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/dot.rs"),
         include_str!("emit/lower/perm.rs"),
+        include_str!("emit/lower/w32_barrier.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/rect.rs"),
+        include_str!("emit/relay.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
@@ -81,6 +112,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/sp3.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),
+        include_str!("ir/tests.rs"),
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
@@ -92,18 +124,45 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_AMD_FAST_FP",
+    "LARP_BOUNDED_ROOT_BYTES",
+    "LARP_BUNDLE_TABLE_SRVS",
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
+    "LARP_GFX_REG_OPT",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HOST_FLOAT",
+    "LARP_HOST_NATIVE_F16",
     "LARP_HOST_WAVE",
     "LARP_INTERP_HIGH_HALF",
+    "LARP_JOINED_TABLES",
     "LARP_JOIN_EDGES",
     "LARP_KILLS_GO_ON",
+    "LARP_LIGHTING_GATES",
     "LARP_LOOP_EXIT",
+    "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_MESH_EXACT",
     "LARP_NATIVE_WAVE64",
+    "LARP_PACKED_SHIFTS",
+    "LARP_PIXEL_WAVE_SKIP",
+    "LARP_PROMOTE_BINDINGS",
+    "LARP_PROMOTE_CBVS",
+    "LARP_PROMOTE_SAMPLERS",
+    "LARP_PROMOTE_SRVS",
+    "LARP_PROMOTE_TABLE_SRVS",
+    "LARP_PROMOTE_TABLE_UAVS",
+    "LARP_RDNA_FLOAT",
+    "LARP_ROOT_BUDGET_GUARD",
+    "LARP_SELECTIVE_SKIPS",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SMEM_VEC",
+    "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_VODKA_PASSES",
+    "LARP_W32_BARRIER_OPT",
+    "LARP_WAVE_FAST_SKIP",
 ];

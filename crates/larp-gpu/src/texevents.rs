@@ -870,7 +870,7 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<(Arc<crate::host::uploadpool::PooledUpload>, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -997,34 +997,105 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
+    if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 8);
+    }
+    if logical >= 8 {
+        4
+    } else if logical >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Deterministic shard index for a texture's title address so every [`Late`]
+/// targeting the same texture runs on the same worker in strict FIFO order.
+fn texevent_shard_for(address: u64, shards: usize) -> usize {
+    if shards <= 1 {
+        return 0;
+    }
+    let mixed = (address >> 12) ^ (address >> 24);
+    (mixed as usize) % shards
+}
+
+/// Hands `late` to a small sharded pool of texture worker threads (started on
+/// first use) so distinct streamed textures detile across cores ahead of
+/// submissions while all updates for the same texture stay strictly in-order.
+/// Ported from MrEikka/jaxe & VictoryX-dev/Revive#107 (GPL-3.0-or-later).
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Shard {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        more: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
+    let shards = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
+        let count = texevent_threads_for(logical, raw.as_deref());
+        let mut shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let shard = Arc::new(Shard {
+                queue: Mutex::new(std::collections::VecDeque::new()),
+                more: std::sync::Condvar::new(),
+            });
+            let s = shard.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let next = {
+                        let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = s.more.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&next, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => shards.push(shard),
+                Err(e) if shards.is_empty() => {
+                    tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
+                    return Vec::new();
+                }
+                Err(_) => break,
             }
         }
+        tracing::info!(workers = shards.len(), "texture events: sharded texture worker pool started (LARP_TEXEVENT_THREADS)");
+        shards
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if !shards.is_empty() {
+        let shard = &shards[texevent_shard_for(late.address, shards.len())];
+        shard.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        shard.more.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod texevent_pool_tests {
+    #[test]
+    fn texevent_pool_sizing_and_per_texture_sharding() {
+        assert_eq!(super::texevent_threads_for(2, None), 1);
+        assert_eq!(super::texevent_threads_for(4, None), 2);
+        assert_eq!(super::texevent_threads_for(8, None), 4);
+        assert_eq!(super::texevent_threads_for(16, None), 4);
+        assert_eq!(super::texevent_threads_for(16, Some("1")), 1);
+        assert_eq!(super::texevent_threads_for(16, Some("99")), 8);
+        assert_eq!(super::texevent_threads_for(16, Some("0")), 1);
+        let s1 = super::texevent_shard_for(0x1234_5000, 4);
+        let s2 = super::texevent_shard_for(0x1234_5000, 4);
+        assert_eq!(s1, s2);
+        assert!(s1 < 4);
+        assert_eq!(super::texevent_shard_for(0x1234_5000, 1), 0);
     }
 }
 
 struct Arena {
-    buffer: ID3D12Resource,
-    data: *mut u8,
+    upload: Arc<crate::host::uploadpool::PooledUpload>,
     used: u64,
 }
 
@@ -1056,28 +1127,24 @@ enum Want {
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
-    Own(ID3D12Resource, *mut u8),
+    Own(Arc<crate::host::uploadpool::PooledUpload>),
     Arena(Arena),
 }
 
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
+/// A cut of upload memory: the pooled upload, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (Arc<crate::host::uploadpool::PooledUpload>, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
-        }
-        Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
-        }
+        Want::Own(len) => Made::Own(crate::host::uploadpool::PooledUpload::take(host, len, "")?),
+        Want::Arena => Made::Arena(Arena {
+            upload: crate::host::uploadpool::PooledUpload::take(host, ARENA, "texture events' upload memory")?,
+            used: 0,
+        }),
     })
 }
 
@@ -1091,7 +1158,10 @@ impl Queue {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(upload)) => {
+                    let data = upload.data();
+                    Ok(((upload, 0, data), None))
+                }
                 _ => Err(Want::Own(len)),
             };
         }
@@ -1108,7 +1178,7 @@ impl Queue {
         let at = a.used;
         a.used += len;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((a.upload.clone(), at, unsafe { a.upload.data().add(at as usize) }), spare))
     }
 }
 
@@ -2637,8 +2707,8 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
-/// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+/// pooled upload, the offset in it, where the CPU writes them (`crate::mips`).
+pub(crate) fn upload_memory(len: u64) -> Option<(Arc<crate::host::uploadpool::PooledUpload>, u64, *mut u8)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
 
@@ -2768,7 +2838,7 @@ pub(crate) struct ObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: Arc<crate::host::uploadpool::PooledUpload>,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -3613,7 +3683,7 @@ pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<(Arc<crate::host::uploadpool::PooledUpload>, u64, Arc<Shape>)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3621,7 +3691,7 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+    pub(crate) fn buffer(&self) -> Option<Arc<crate::host::uploadpool::PooledUpload>> {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
@@ -3640,7 +3710,7 @@ impl Upload {
                 (sub, footprint)
             })
             .collect();
-        Some((buffer, copies))
+        Some((buffer.resource(), copies))
     }
 }
 

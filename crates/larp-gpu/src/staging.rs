@@ -25,15 +25,30 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
 /// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
+const ARENA: u64 = 32 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
+const ARENA_PIECE_MOST: u64 = 16 << 20;
+/// Default idle retention window for spare upload arenas (60 s, avoiding
+/// churn during brief pauses; `LARP_STAGING_IDLE_MS` overrides).
+const IDLE_MS: u64 = 60_000;
+
+fn parse_idle_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(1_000, 600_000))
+        .unwrap_or(IDLE_MS)
+}
+
+fn idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_idle_ms(std::env::var("LARP_STAGING_IDLE_MS").ok().as_deref()))
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -72,7 +87,7 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms()
     }
 }
 
@@ -224,12 +239,93 @@ pub(crate) struct Want {
 }
 
 impl Want {
+    /// Bytes of the allocation this request will make.
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { ARENA }
+    }
+}
+
+/// Where a [`Want::make`] upload allocation was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Placement {
+    CardMapped = 0,
+    UploadFallback = 1,
+    UploadOverBudget = 2,
+}
+
+#[repr(align(64))]
+struct PaddedCounter(AtomicU64);
+
+static PLACEMENTS: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+static PLACEMENT_LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+fn record_placement(counts: &[PaddedCounter; 3], placement: Placement) {
+    counts[placement as usize].0.fetch_add(1, Relaxed);
+}
+
+fn should_log_once(flags: &[AtomicBool; 3], placement: Placement) -> bool {
+    let flag = &flags[placement as usize];
+    !flag.load(Relaxed) && !flag.swap(true, Relaxed)
+}
+
+/// Allocates CPU-written (write-combined), GPU-read staging memory across
+/// native Windows and Wine/Proton, preferring card-mapped ReBAR (`GPU_UPLOAD`)
+/// memory while local VRAM stays within the 80% budget (`cardmem::reserve_place`)
+/// and falling back cleanly to host `UPLOAD` memory otherwise.
+fn allocate_staging<T, R>(
+    reserve_budget: impl FnOnce() -> Option<R>,
+    release_budget: impl FnOnce(R),
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<(T, Placement)> {
+    if let Some(reservation) = reserve_budget() {
+        if let Some(buf) = try_card() {
+            Some((buf, Placement::CardMapped))
+        } else {
+            release_budget(reservation);
+            try_upload().map(|buf| (buf, Placement::UploadFallback))
+        }
+    } else {
+        try_upload().map(|buf| (buf, Placement::UploadOverBudget))
+    }
+}
+
+impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let bytes = self.bytes();
+        let ((buffer, data), placement) = allocate_staging(
+            || crate::cardmem::reserve_place(bytes),
+            crate::cardmem::release_place,
+            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
+        record_placement(&PLACEMENTS, placement);
+        if should_log_once(&PLACEMENT_LOGGED, placement) {
+            match placement {
+                Placement::CardMapped => {
+                    tracing::info!(
+                        bytes,
+                        "staging: upload arenas placed in card-mapped memory (said once)"
+                    );
+                }
+                Placement::UploadFallback => {
+                    tracing::info!(
+                        bytes,
+                        "staging: card-mapped upload allocation unavailable; fell back to host UPLOAD memory (said once)"
+                    );
+                }
+                Placement::UploadOverBudget => {
+                    tracing::info!(
+                        bytes,
+                        "staging: local card memory near budget; routing upload allocation to host UPLOAD memory (said once)"
+                    );
+                }
+            }
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -290,5 +386,65 @@ mod tests {
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn allocate_staging_prefers_card_mapped_within_budget_and_falls_back_to_upload() {
+        let mut fallback_called = false;
+        let mut released = None;
+        let got = allocate_staging(
+            || Some(42u32),
+            |token| released = Some(token),
+            || Some("card_mapped"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some(("card_mapped", Placement::CardMapped)));
+        assert!(!fallback_called);
+        assert_eq!(released, None);
+
+        let mut released = None;
+        let got = allocate_staging(
+            || Some(7u32),
+            |token| released = Some(token),
+            || None,
+            || Some("upload"),
+        );
+        assert_eq!(got, Some(("upload", Placement::UploadFallback)));
+        assert_eq!(released, Some(7));
+
+        let mut card_called = false;
+        let mut released_over = false;
+        let got = allocate_staging(
+            || None::<u32>,
+            |_| released_over = true,
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some(("upload", Placement::UploadOverBudget)));
+        assert!(!card_called);
+        assert!(!released_over);
+    }
+
+    #[test]
+    fn staging_cut_requests_32mib_arenas_and_16mib_piece_threshold() {
+        assert_eq!(ARENA, 32 << 20);
+        assert_eq!(ARENA_PIECE_MOST, 16 << 20);
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let Err(arena_edge) = staging.cut(ARENA_PIECE_MOST) else {
+            panic!("empty staging must request an arena at ARENA_PIECE_MOST");
+        };
+        assert!(!arena_edge.own);
+        assert_eq!(arena_edge.bytes(), ARENA);
+        let Err(own_edge) = staging.cut(ARENA_PIECE_MOST + 1) else {
+            panic!("staging must request its own buffer above ARENA_PIECE_MOST");
+        };
+        assert!(own_edge.own);
+        assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST + 1);
     }
 }

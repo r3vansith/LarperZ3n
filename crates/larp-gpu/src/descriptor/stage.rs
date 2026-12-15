@@ -165,6 +165,8 @@ impl<T> std::ops::Deref for Apart<T> {
 struct Heap {
     /// Held for its slots.
     _heap: ID3D12DescriptorHeap,
+    /// Retirements can write null descriptors after the original HostHeap drops.
+    shadow: super::host::ViewShadow,
     cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
@@ -201,16 +203,18 @@ static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 /// apart) hold the staged views; its table of raw view shifts is
 /// `shifts`. The first view heap made gives them; a later one is told
 /// nothing.
-pub(crate) fn use_region(
+pub(super) fn use_region(
     heap: &ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    shadow: &super::host::ViewShadow,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
+        shadow: shadow.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
@@ -242,9 +246,14 @@ pub(crate) fn numbered(index: u32) -> Option<usize> {
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
 }
 
-/// Where staging slot `slot` is.
-fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
+/// Borrow both heaps and the matching metadata for this staged write.
+fn target(heap: &Heap, slot: u32) -> super::host::StagedTarget<'_> {
+    super::host::StagedTarget {
+        visible: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step },
+        shadow: &heap.shadow,
+        index: heap.base + slot,
+        shifts: heap.shifts.as_deref(),
+    }
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
@@ -468,7 +477,7 @@ impl Drop for Ended {
         {
             for f in &framed {
                 // Per-frame views describe placed memory inline. Their title object is never needed.
-                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::null_for(&f.view, target(heap, f.slot));
                 super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
                 heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -811,7 +820,7 @@ impl Drop for Kept {
         {
             // Staged::drop publishes the slot to other threads and retires the resource.
             // Replace the descriptor while we still own both.
-            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::null_for_retired(&self.view, target(heap, self.staged.slot), resource);
             super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
         }
     }
@@ -1073,7 +1082,8 @@ pub(crate) fn left(start: u64, end: u64) {
 /// once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARED: [std::sync::RwLock<Option<Map<Arc<Kept>>>>; SHARDS] =
+    [const { std::sync::RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1088,7 +1098,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static std::sync::RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
@@ -1646,46 +1656,66 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
-        m.begin();
-        let address = super::placed_address(i, generation)?;
-        if !within(&m.heap, address, address + 1) {
-            return None;
-        }
-        let heap = heap()?;
-        if let Some(f) = m.fallback.get(&key)
-            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+    // Lock-free graphics-heap range check before locking thread-local `MINE` so
+    // placed textures, mip handles, and static buffers never take `MINE`'s mutex.
+    let framed = match super::placed_address(i, generation) {
+        Some(address)
+            if crate::regions::in_graphics_heap(address as usize, address.saturating_add(1) as usize) =>
         {
-            count(N::FallbackFound);
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+            with_mine(|m| {
+                m.begin();
+                if !within(&m.heap, address, address + 1) {
+                    return None;
+                }
+                let heap = heap()?;
+                if let Some(f) = m.fallback.get(&key)
+                    && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+                {
+                    count(N::FallbackFound);
+                    return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+                }
+                if !make {
+                    return Some(Got::Gone);
+                }
+                // Made again in another slot if a change met it (the old one stays
+                // its set's until the set goes).
+                let view = view_at(i, generation)?;
+                let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+                if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                    return None;
+                }
+                Some(match m.frame(heap, view, range) {
+                    Ok((framed, _)) => {
+                        count(N::FallbackMade);
+                        let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                        m.fallback.insert(key, framed);
+                        Got::Staged(taken)
+                    }
+                    Err(got) => got,
+                })
+            })
         }
-        if !make {
-            return Some(Got::Gone);
-        }
-        // Made again in another slot if a change met it (the old one stays
-        // its set's until the set goes).
-        let view = view_at(i, generation)?;
-        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-            return None;
-        }
-        Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
-                count(N::FallbackMade);
-                let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
-                m.fallback.insert(key, framed);
-                Got::Staged(taken)
-            }
-            Err(got) => got,
-        })
-    });
+        _ => None,
+    };
     if let Some(got) = framed {
         return got;
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    // (`LARP_RECORD_PACK`: a view kept and not met by a change, under the shared read lock)
+    if crate::draw::iacache::on()
+        && let Some(found) = shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key))
+        && !found.met.load(Acquire)
+    {
+        touch(&found.used, now);
+        return Got::Staged(Taken::kept(found, Found::Fallback, false));
+    }
+    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -1754,7 +1784,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
+    let at = target(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
@@ -1765,7 +1795,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    let resource = match super::host::make_staged(&view, at) {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
@@ -1903,6 +1933,10 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         }
     };
     ways::add(way);
+    // Skip locking thread-local `MINE` for non-graphics-heap placed buffers.
+    if !crate::regions::in_graphics_heap(range.0 as usize, range.1 as usize) {
+        return [0; 5];
+    }
     let Some(heap) = heap() else { return [0; 5] };
     with_mine(|m| {
         m.begin();
@@ -2010,7 +2044,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift)) = super::host::make_staged(&view, target(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2239,7 +2273,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
@@ -2504,7 +2538,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2536,7 +2570,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });

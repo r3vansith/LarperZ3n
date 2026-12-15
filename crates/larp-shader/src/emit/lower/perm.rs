@@ -336,6 +336,14 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                promoted_cbvs: l.promoted_cbvs,
+                promoted_srvs: l.promoted_srvs,
+                promoted_table_srvs: l.promoted_table_srvs,
+                promoted_bundle: l.promoted_bundle,
+                promoted_samplers: l.promoted_samplers,
+                promoted_table_uavs: l.promoted_table_uavs,
+                raw_uav_shift_base: l.raw_uav_shift_base,
+                packed_shifts: l.packed_shifts,
             }
         }
 

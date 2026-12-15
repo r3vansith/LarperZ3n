@@ -103,10 +103,26 @@ use windows::core::Interface;
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// set and not 0). Cached in an `AtomicU8` so hot callers (`tablefill::add`)
+/// inline a single relaxed load when off.
+#[inline(always)]
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    const UNSET: u8 = 0;
+    const OFF: u8 = 1;
+    const ON: u8 = 2;
+    static STATE: AtomicU8 = AtomicU8::new(UNSET);
+    match STATE.load(Ordering::Relaxed) {
+        OFF => false,
+        ON => true,
+        _ => init_times(&STATE),
+    }
+}
+
+#[cold]
+fn init_times(state: &AtomicU8) -> bool {
+    let on = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
+    state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Whether lists take timestamps at all in this run.

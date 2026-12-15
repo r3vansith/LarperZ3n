@@ -60,6 +60,25 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so `release_held()` and
+/// `release_held_at_present()` skip the `WAITING` mutex when no queue holds work.
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Adds `queue` to [`WAITING`] if absent and keeps [`WAITING_LEN`] in sync.
+fn waiting_push(queue: usize) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&queue) {
+        waiting.push(queue);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
+
+/// Removes `queue` from [`WAITING`] and keeps [`WAITING_LEN`] in sync.
+fn waiting_remove(queue: usize) {
+    let mut waiting = lock(&WAITING);
+    waiting.retain(|&w| w != queue);
+    WAITING_LEN.store(waiting.len(), Ordering::Release);
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -153,6 +172,9 @@ fn watch_values() {
             }
         }
         std::thread::sleep(VALUE_WATCH);
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            continue;
+        }
         // Without a wait for a lock a looker holds: it looks itself.
         let met = WAITING.try_lock().is_ok_and(|waiting| {
             waiting.iter().any(|&q| {
@@ -240,6 +262,11 @@ fn submit_cut(this: This, lists: &[This]) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
+    // `LARP_VIEW_PASS_AHEAD`: the frame's pass over the heap's buffer views, made ahead in a
+    // list of its own, goes first when one of these lists asked for it.
+    if let Some(list) = crate::viewpass::before(lists) {
+        submit_own(this, host, list);
+    }
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -267,8 +294,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions are split into closed groups (`sendprep`) so the
+        // GPU starts executing earlier groups while later groups prepare.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -306,10 +334,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_push(this as usize);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -323,6 +348,7 @@ pub(crate) struct Ahead {
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
+    asks: bool,
 }
 
 // SAFETY: detached host D3D12 lists are free-threaded; queue stays alive until release drains submitahead.
@@ -330,6 +356,7 @@ unsafe impl Send for Ahead {}
 
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
+        let asks = crate::viewpass::asks(lists);
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
@@ -339,6 +366,7 @@ impl Ahead {
             head,
             tail,
             lists: lists.len(),
+            asks,
         }
     }
 
@@ -364,6 +392,7 @@ impl Ahead {
         my_order.extend(order.into_iter().map(|i| base + i));
         mine.extend(taken);
         self.lists += next.lists;
+        self.asks |= next.asks;
         Ok(())
     }
 
@@ -372,9 +401,14 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
+        if self.asks
+            && let Some(list) = crate::viewpass::before_asked()
+        {
+            submit_own(this, host, list);
+        }
         let (now, behind) = if lock(&queue(this).held).is_empty() { (self.head, Vec::new()) } else { (Vec::new(), self.head) };
         for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+            crate::host::sendprep::execute_detached(host, taken, order, self.to, [0; 2]);
         }
         let mut pushed = false;
         {
@@ -390,13 +424,26 @@ impl Ahead {
             }
         }
         if pushed {
-            let mut waiting = lock(&WAITING);
-            if !waiting.contains(&(this as usize)) {
-                waiting.push(this as usize);
-            }
+            waiting_push(this as usize);
         }
         release_held(false, Releaser::Queue);
     }
+}
+
+/// A host list of the layer's own (`crate::viewpass`), sent before the title's
+/// lists of the execute under way: at once if the queue holds nothing, else
+/// behind what it holds.
+fn submit_own(this: This, host: &crate::host::Host, list: crate::list::Detached) {
+    {
+        let mut held = lock(&queue(this).held);
+        if !held.is_empty() {
+            held.push(Held::Run(vec![list], vec![0], [0; 2]));
+            drop(held);
+            waiting_push(this as usize);
+            return;
+        }
+    }
+    host.execute_late(vec![list], vec![0], crate::queues::for_kind(queue(this).kind), [0; 2]);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -543,7 +590,7 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                waiting_remove(q);
             }
         }
         if !moved {
@@ -560,7 +607,7 @@ fn drain_held(all: bool) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -597,7 +644,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -762,6 +809,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -955,12 +1003,7 @@ fn wait_now(this: This, fence: This, value: u64) {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            waiting_push(this as usize);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
@@ -1117,6 +1160,8 @@ extern "system" fn present(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    // `LARP_VIEW_PASS_AHEAD`: kick the buffer-view heap pass for the next frame.
+    crate::viewpass::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

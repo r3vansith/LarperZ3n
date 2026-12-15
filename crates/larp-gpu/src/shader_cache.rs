@@ -23,13 +23,15 @@ use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
+            let _ = CACHE_DIR.set(dir);
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
@@ -78,10 +80,25 @@ fn build() -> &'static [u8; 32] {
         // the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::host_uses_native_f16()),
+            u8::from(larp_shader::emit::w32_barrier_opt()),
+            u8::from(larp_shader::emit::selective_skips_enabled()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
+            larp_shader::emit::host_float_bits() as u8,
+            larp_shader::emit::host_rdna_float() as u8,
+            u8::from(larp_shader::emit::smem_vec()),
+            u8::from(larp_shader::emit::shader_d2()),
+            u8::from(larp_shader::emit::vodka_passes()),
+            u8::from(larp_shader::emit::gfx_reg_opt()),
+            u8::from(larp_shader::emit::lighting_gates_enabled()),
+            u8::from(larp_shader::emit::wave_fast_skip_enabled()),
+            u8::from(larp_shader::emit::loop_lighting_gates_enabled()),
+            u8::from(larp_shader::emit::pixel_wave_skip_enabled()),
+            u8::from(larp_shader::emit::promote_bindings_enabled()),
+            u8::from(larp_shader::emit::root_budget_guard()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
@@ -102,8 +119,12 @@ fn build() -> &'static [u8; 32] {
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }
-        // And which clean-up passes ran over the translated code.
+        if larp_shader::emit::mesh_wave32_enabled() {
+            hash.update(b"LARP_MESH_WAVE32=1\0");
+        }
+        // And which clean-up passes and Fast-FP mode ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        hash.update(&[larp_shader::emit::fast_fp_flags()]);
         *hash.finalize().as_bytes()
     })
 }
@@ -121,6 +142,27 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Unpromoted translation fallback (for replacement shaders without promoted
+/// sidecars or stages whose combined root signature overflows 64 DWORDs).
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| {
+            larp_shader::emit::translate(c).map_err(|e| e.to_string())
+        })
+    };
+    translation(container, "shader-unpromoted.dxil", translate)
+}
+
+/// Unpromoted quad-masked pixel shader variant fallback.
+pub(crate) fn host_shader_quad_masked_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| {
+            larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string())
+        })
+    };
+    translation(container, "shader-quad-mask-unpromoted.dxil", translate)
 }
 
 /// `LARP_INTERP_HIGH_HALF` (`report` or `1`, GIMZZY's larp fork v3.0.0): the translation
@@ -195,8 +237,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3: VSH5 with promoted bindings + BLAKE3 entry integrity digest.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -234,6 +276,12 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
+        if let Some(dir) = CACHE_DIR.get()
+            && !crate::cache_space::admit(dir, 0)
+        {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return (converter.translate)(container);
+        }
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
@@ -258,7 +306,10 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+/// The cache file format's name. `VSH5`: adds promoted root/table bindings,
+/// `raw_uav_shift_base`, `packed_shifts`, and a trailing BLAKE3 integrity digest;
+/// older formats are ignored and translated again.
+const MAGIC: &[u8; 4] = b"VSH5";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -369,10 +420,53 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(b_reg, slot, entry) in &s.promoted_cbvs {
+        word(&mut out, u32::from(b_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, max_bytes);
+    }
+    word(&mut out, s.promoted_table_srvs.len() as u32);
+    for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.promoted_bundle));
+    word(&mut out, s.promoted_samplers.len() as u32);
+    for &(s_reg, slot, first, count) in &s.promoted_samplers {
+        word(&mut out, u32::from(s_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, first);
+        word(&mut out, u32::from(count));
+    }
+    word(&mut out, s.promoted_table_uavs.len() as u32);
+    for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
+        word(&mut out, u32::from(u_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.packed_shifts));
+    word(&mut out, u32::from(s.raw_uav_shift_base));
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(digest.as_bytes());
     out
 }
 
 fn decode(bytes: &[u8]) -> Option<HostShader> {
+    let (body, stored_digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+    if blake3::hash(body).as_bytes() != stored_digest {
+        return None;
+    }
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -388,7 +482,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             Some(self.take(n)?.to_vec())
         }
     }
-    let mut r = Reader(bytes);
+    let mut r = Reader(body);
     if r.take(4)? != MAGIC {
         return None;
     }
@@ -454,6 +548,58 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_cbvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let promoted_bundle = u8::try_from(r.word()?).ok()?;
+    let n = r.word()? as usize;
+    let mut promoted_samplers = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_samplers.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_uavs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let packed_shifts = r.word()? != 0;
+    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -469,6 +615,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        raw_uav_shift_base,
+        packed_shifts,
     })
 }
 
