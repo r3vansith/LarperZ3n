@@ -96,7 +96,7 @@ LarperZ3n works standalone or paired with [**PUNKSCALER**](https://github.com/r3
   - `NrBackend = off`, `AmdGraphicsWait = 0`
   - `MochizukiRenoIntensity = auto`, `MochizukiRenoLocalTone = auto`
   - `[fakenvapi]` and `[DLSSG]` overrides set to `auto`
-- Keep process priority at **`Normal`** (`LARP_OPT_RECORD_PRIORITY=1`, `LARP_STORAGE_PRIORITY=below_normal`).
+- Keep process priority at **`Normal`** (`LARP_OPT_RECORD_PRIORITY=1`, `LARP_STORAGE_PRIORITY=normal`).
 
 ---
 

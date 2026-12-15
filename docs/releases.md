@@ -1,50 +1,38 @@
-# Releases — which one do I download?
+# Releases — Which Build Should I Download?
 
-Releases are on [GitHub](https://github.com/gamingwithhomie/larp/releases) and mirrored (same files) on [Codeberg](https://codeberg.org/gamingwithhomie/larp/releases).
+Official releases are published on [GitHub (`r3vansith/LarperZ3n`)](https://github.com/r3vansith/LarperZ3n/releases) and mirrored on [`git.gtahub.st/r3vansith/LarperZ3n`](https://git.gtahub.st/r3vansith/LarperZ3n).
 
-## Channels
+## Binaries in Each Release
 
-| Channel | Release title looks like | Who it's for |
-|---|---|---|
-| **Stable** | `vX.Y.Z - Windows (NVIDIA) + Linux/Proton [Stable]` (marked **Latest**) | NVIDIA on Windows, and Linux/Proton (both NVIDIA and Linux zips are attached to this same release) |
-| **AMD test** | `vX.Y.Z-amd - Windows (AMD Radeon) [Pre-release Test]` (marked **Pre-release**) | AMD Radeon on Windows — includes AMD-specific shader/heap/compiler fixes (`LARP_NO_LIVE_QUADS`, `LARP_HEAP_FIRST_LANE`, `LARP_COMPILER_GUARD`, `LARP_ANTILAG2`, `LARP_LOOP_EXIT`, `LARP_EVEN_PACING`). **AMD users should use this one, not the NVIDIA Stable `larp.exe`.** |
-| **Linux test** | `vX.Y.Z - Linux/Proton [Test]` (marked **Pre-release**, when shipped ahead of Stable) | Linux / SteamOS / Proton + `vkd3d-proton` users testing early Linux/RADV fixes |
-| **Previous** | the two releases below the current pair | Rollback/bisecting only. **Don't use these for playing.** |
-| **Archive** | *(not on the Releases page)* | Older builds (`v1.0.6`–`v1.0.11`, the date-based `Enhanced` builds, the DualSense test build, stock `1c2a608`) were removed from the Releases page to keep it readable. Their **git tags and source remain** in the repo (e.g. tag `v1c2a608-stock-original`, branch `stock-original`) — build from the tag if you ever need one. |
+LarperZ3n ships **source code and clean executables only** (GPL-3.0-or-later). No proprietary vendor DLLs (DLSS, FSR, XeSS, Streamline) or game assets are bundled.
 
-Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, major = breaking changes.
+| File | Target CPU | Recommended For |
+| :--- | :--- | :--- |
+| `larperzen-x86-64-v3.exe` | AVX2 / BMI2 (Intel Haswell+, AMD Zen+) | Universal Windows 11 build (default choice for most PCs). |
+| `larperzen-znver3.exe` | Native AMD Zen 3 (`-C target-cpu=znver3`) | AMD Ryzen 5000+ CPUs (including Ryzen 5 5600). |
+| `SHA256SUMS.txt` | — | Verifiable SHA-256 checksums for every release binary. |
 
-## Files in each release
+> **Optional upscaler pairing:** Pair with [**PUNKSCALER**](https://github.com/r3vansith/punkscaler) (`winmm.dll`) as a decoupled external plugin for **OpenSR / FSR 4**, keeping `[Spoofing] Dxgi = false` in `OptiScaler.ini`.
 
-| File | Use it when |
-|---|---|
-| `larp-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Larp\` folder |
-| `larp-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe`) |
-| `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
-| `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
+## Updating Without Recompiling Shaders
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder.
+Replace your existing `bin\larperzen.exe` (or `bin\larp.exe`) while keeping your `cache\`, `data\`, and `game-dir.txt` intact. Starting from an empty `cache\` forces a full shader recompile.
 
-## Updating without recompiling shaders
+Native Windows pipeline blobs are stored per adapter and driver version (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so GPU driver updates cleanly start a separate cache folder.
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
+## Shader Cache (`VSH5`) Policy
 
-Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
-
-**Release policy:** Patch releases (`v1.1.x`) stay **Cache: NONE** whenever possible; shader-translator upgrades are batched together into major milestones (such as `v1.2.0`) so users only recompile once.
-
-## Shader/pipeline cache label (in every release's notes)
-
-Every release states, right under its title, what updating from the previous release does to your cache — so you can skip an update if you don't want to recompile:
+Every release note states its shader cache impact:
 
 | Label | Meaning |
-|---|---|
-| **NONE** | No shader/pipeline recompile. Drop-in `larp.exe` update, first launch is normal. |
-| **PARTIAL** | Only pipelines for new/changed features are created on first launch (a bit longer, not a full recompile). The existing shader cache is reused. |
-| **FULL** | The shader translator or replacement shaders changed, so the first launch recompiles all shaders/pipelines (can take a while). Later launches reuse the new cache. Keep your `cache\` folder — it is invalidated automatically, deleting it changes nothing. |
+| :--- | :--- |
+| **0-rebuild (`NONE`)** | Drop-in binary update. Existing `VSH5` shader and pipeline caches are reused immediately. |
+| **1 controlled rebuild (`VSH5`)** | `crates/larp-shader/` or `shaders/replace/` changed. First launch recompiles shaders once (~25 s on a 6-core Ryzen 5 5600); subsequent launches reuse the new cache. |
 
-The label is per file when a release ships different builds (e.g. the NVIDIA zip can be **NONE** while the Linux zip in the same release is **FULL**). Maintainers: the label is decided by whether `crates/larp-shader/`, `crates/larp-gpu/src/shader_cache.rs` or `shaders/replace/` changed since the previous tag (`git diff <prev-tag>..<tag> -- crates/larp-shader crates/larp-gpu/src/shader_cache.rs shaders`) — any change there means **FULL** for that build; pipeline-only feature work is **PARTIAL**; neither is **NONE**.
+## Verifying a Download
 
-## Verifying a download
+Check the binary hash against `SHA256SUMS.txt` in PowerShell:
 
-Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+```powershell
+Get-FileHash .\larperzen-x86-64-v3.exe -Algorithm SHA256
+```
