@@ -506,6 +506,33 @@ pub(crate) fn destination(at: usize, len: usize) {
     }
 }
 
+/// `LARP_BUFOBJ_WRITE_EARLY` (default on; `0`: off, legacy behavior): whether
+/// an object of the uploaded class leaves it when a writable UAV view or root
+/// UAV is created/bound for it ([`shader_writable`]).
+pub(crate) fn write_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_BUFOBJ_WRITE_EARLY").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "buffer objects (LARP_BUFOBJ_WRITE_EARLY=0): objects leave uploaded class only at bind gpu_writes"
+            );
+        }
+        on
+    })
+}
+
+/// A view shaders may write is about to be made of `[at, at + len)`, or a root
+/// UAV a shader writes is bound at `at` (`len` 1): objects of the uploaded
+/// class leave it first (`Leave::ShaderWrites`) so the lookup returns the
+/// mirrored copy whose writes are tracked and copied back.
+#[inline]
+pub(crate) fn shader_writable(at: usize, len: usize) {
+    if ANY.load(Relaxed) && write_early() {
+        leave_over(at, len, Leave::ShaderWrites);
+    }
+}
+
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);

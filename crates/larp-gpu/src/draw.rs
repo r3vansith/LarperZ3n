@@ -4694,6 +4694,10 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
+            // Uploaded-class buffer objects written via root UAV leave before lookup.
+            if writes {
+                crate::bufobj::shader_writable(a as usize, 1);
+            }
             let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {

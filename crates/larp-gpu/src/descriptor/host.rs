@@ -3722,6 +3722,9 @@ fn buffer_uav_inner(
     force_raw: bool,
 ) -> Option<(Kept, u32, u8)> {
     use buffer_null as w;
+    // Shaders may write through this UAV: leave uploaded class before lookup
+    // so the view binds the mirrored copy (`crate::bufobj::shader_writable`).
+    crate::bufobj::shader_writable(address as usize, len as usize);
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
