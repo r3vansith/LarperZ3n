@@ -516,6 +516,9 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Updated under the lane lock on either side of Condvar::wait.
+    sleepers: usize,
+    completion_waiters: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -632,6 +635,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
+                    sleepers: 0,
+                    completion_waiters: 0,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
@@ -669,6 +674,30 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publishes newly available reads under the lane lock and wakes only as
+    /// many sleeping workers as there are new reads (avoiding thundering herd).
+    fn publish(&self, lanes: &mut Lanes, id: u64) {
+        let reads = lanes.submit(id);
+        let wake = reads.min(lanes.sleepers);
+        if wake == 0 {
+            return;
+        }
+        if wake == lanes.sleepers {
+            self.work.notify_all();
+        } else {
+            for _ in 0..wake {
+                self.work.notify_one();
+            }
+        }
+    }
+
+    fn wait_completion<'a>(&self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.completion_waiters += 1;
+        let mut lanes = self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.completion_waiters -= 1;
+        lanes
     }
 }
 
@@ -743,7 +772,9 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            lanes.sleepers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.sleepers -= 1;
             continue;
         };
         drop(lanes);
@@ -779,7 +810,9 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.completion_waiters != 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -895,10 +928,10 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns the number of newly added reads.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -910,13 +943,14 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        let before = lane.reads.len();
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -928,7 +962,9 @@ impl Lanes {
             }
         }
         lane.flush();
+        let added = lane.reads.len() - before;
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        added
     }
 }
 
@@ -1013,10 +1049,7 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_completion(lanes);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -1193,14 +1226,10 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            scheduler.publish(&mut lanes, id);
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_completion(lanes);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1220,8 +1249,7 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    scheduler.publish(&mut lanes, id);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1830,6 +1858,8 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
+            sleepers: 0,
+            completion_waiters: 0,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
