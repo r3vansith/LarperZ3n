@@ -107,6 +107,7 @@ impl SectionIndex {
         }
     }
 
+    #[allow(dead_code)]
     fn views_overlapping(&self, start: u64, end: u64, out: &mut Vec<(u64, u64, usize)>) {
         out.clear();
         self.each_overlapping(start, end, |s, e, a| {
@@ -317,6 +318,7 @@ impl Views {
         out
     }
 
+    #[allow(dead_code)]
     fn aliases_of_range(&self, at: usize, len: usize, fewer_than: usize, mut each: impl FnMut(usize)) {
         if len == 0 || fewer_than == 0 || self.views.is_empty() {
             return;
@@ -395,6 +397,7 @@ pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
 /// lies in): the other addresses that show its bytes, as
 /// [`aliases_of_block`] gives them, where they are fewer than `fewer_than`
 /// (else none). One look at the views for the whole range.
+#[allow(dead_code)]
 pub(crate) fn aliases_of_range(at: usize, len: usize, fewer_than: usize, each: impl FnMut(usize)) {
     if !HAS_VIEWS.load(Acquire) {
         return;

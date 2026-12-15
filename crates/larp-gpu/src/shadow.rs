@@ -2263,6 +2263,7 @@ impl Shadow {
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
+    #[allow(dead_code)]
     pub(crate) fn fed(&self) -> bool {
         self.fed
     }
