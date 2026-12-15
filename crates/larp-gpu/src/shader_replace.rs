@@ -799,6 +799,11 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Whether the replacement folder has an entry for `(hash, stage)`.
+pub fn has(hash: &str, stage: &str) -> bool {
+    entry(hash, stage).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -906,6 +911,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
+    host.promoted_cbvs.clear();
+    host.promoted_srvs.clear();
+    host.promoted_table_srvs.clear();
+    host.promoted_bundle = 0;
+    host.promoted_samplers.clear();
+    host.promoted_table_uavs.clear();
+    host.raw_uav_shift_base = 0;
+    host.packed_shifts = false;
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -1009,6 +1022,14 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     for p in &native.layout {
         match p.root {

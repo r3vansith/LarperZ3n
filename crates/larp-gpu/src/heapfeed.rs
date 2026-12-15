@@ -915,6 +915,28 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     feed().cards_own = joined;
 }
 
+/// Frame heaps 4 and 5 are GPU-written. Until the first flip publishes their
+/// ranges, a nonempty read must use the card's copy of the fed heap.
+pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if !CARDS_OWN_ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    cards_own_mine(|own| touches_card_ranges(at, len, own.unwrap_or_default()))
+}
+
+fn touches_card_ranges(at: u64, len: u64, ranges: &[(usize, usize)]) -> bool {
+    let (Ok(from), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else {
+        return true;
+    };
+    let Some(to) = from.checked_add(len) else {
+        return true;
+    };
+    ranges.is_empty() || ranges.iter().any(|&(a, b)| a < to && b > from)
+}
+
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.

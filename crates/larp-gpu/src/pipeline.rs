@@ -145,7 +145,8 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let unpromoted = crate::shader_replace::has(&self.hash, self.stage);
+                let mut done = translate(&self.container, false, unpromoted);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -277,7 +278,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, false);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -304,6 +305,59 @@ impl Shader {
                 }
             },
         )
+    }
+    /// The translation with no binding promoted out of its tables
+    /// (`larp_shader::emit::with_promote_cbvs_disabled`) and no replacement:
+    /// the stage's smallest set of root parameters. Stored in a side table so
+    /// `struct Shader`'s layout stays unchanged across parallel workers.
+    #[inline(always)]
+    pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
+        if self.container.is_empty() {
+            return self.translated();
+        }
+        static UNPROMOTED: std::sync::LazyLock<
+            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
+        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+        let slot: &'static OnceLock<Option<Translated>> = {
+            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (self.hash.clone(), self.stage, quad);
+            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+        };
+        if let Some(t) = slot.get() {
+            return t.as_ref();
+        }
+        self.unpromoted_translated_slow(slot, quad)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpromoted_translated_slow(
+        &self,
+        slot: &'static OnceLock<Option<Translated>>,
+        quad: bool,
+    ) -> Option<&'static Translated> {
+        timed(slot, || {
+            let zone = larp_tracy::zone!(
+                "shader translation (unpromoted fallback)",
+                "{} {}",
+                self.stage,
+                self.hash
+            );
+            let done = translate(&self.container, quad, true);
+            drop(zone);
+            match done {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: unpromoted fallback does not translate"
+                    );
+                    None
+                }
+            }
+        })
     }
 }
 
@@ -397,8 +451,9 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// (`larp_shader::emit::translate_quad_masked`). With `unpromoted`, no binding
+/// is promoted out of its tables.
+fn translate(container: &[u8], quad_masked: bool, unpromoted: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -407,10 +462,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match (quad_masked, unpromoted) {
+        (true, true) => crate::shader_cache::host_shader_quad_masked_unpromoted(container)?,
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container)?,
+        (false, true) => crate::shader_cache::host_shader_unpromoted(container)?,
+        (false, false) => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }

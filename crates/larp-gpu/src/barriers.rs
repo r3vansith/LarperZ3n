@@ -1230,6 +1230,7 @@ pub(crate) fn wait_buffers(
     };
     // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
     // layout (checked at compile time) and `buffers` outlive the call.
+    list.bump_indirect_epoch();
     unsafe { list.list7.Barrier(&[group]) };
 }
 
@@ -1250,6 +1251,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.bump_indirect_epoch();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1617,6 +1619,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             deep::refine_textures(&mut read.textures);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            list.bump_indirect_epoch();
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if !loom::title(list, &mut read.kept, &mut read.textures, !read.twins.is_empty()) {
@@ -1662,6 +1665,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     loom::work(list);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.bump_indirect_epoch();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
