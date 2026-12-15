@@ -70,6 +70,15 @@ fn sync_after_compute() -> bool {
     *ON.get_or_init(|| switch_default_on("LARP_SYNC_AFTER_COMPUTE"))
 }
 
+/// `LARP_SYNC_AFTER_GUARD` (dlih 1.4.2): on unless `=0`.
+/// [`narrow_sync_after_for_dispatch`] narrows only entries that wait for
+/// compute's unordered writes so graphics shaders never lose a wait on a
+/// render-target, depth, or copy write when a compute pass runs in between.
+fn sync_after_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_default_on("LARP_SYNC_AFTER_GUARD"))
+}
+
 /// Whether any of the four is on (read once; logged once).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -266,7 +275,7 @@ fn flush_dispatch_slow(list: &HostList) {
     s.has_pending.store(false, Relaxed);
     if sync_after_compute() && (!p.globals.is_empty() || !p.textures.is_empty()) {
         let pb = &mut *p;
-        let (n, deferred) = narrow_sync_after_for_dispatch(&mut pb.globals, &mut pb.textures);
+        let (n, deferred) = narrow_sync_after_for_dispatch(&mut pb.globals, &mut pb.textures, sync_after_guard());
         if n > 0 {
             count(C_SYNC_AFTER, u64::from(n));
             // A compute list has no graphics stages: no graphics-side wait is owed there.
@@ -406,7 +415,15 @@ fn narrow_textures_to_compute(textures: &mut [Texture], level: u8) -> u32 {
 /// get SyncAfter COMPUTE_SHADING (texture entries only into a layout compute
 /// uses). How many changed, and their accesses after (the owed wait's;
 /// `None` when one of them names any access, `ACCESS_COMMON`).
-fn narrow_sync_after_for_dispatch(globals: &mut [Global], textures: &mut [Texture]) -> (u32, Option<u32>) {
+///
+/// With `guard` (`LARP_SYNC_AFTER_GUARD`, on by default), only entries whose
+/// before-side is compute's unordered writes alone are narrowed, so graphics
+/// shaders never lose a wait on a render-target, depth, or copy write.
+fn narrow_sync_after_for_dispatch(
+    globals: &mut [Global],
+    textures: &mut [Texture],
+    guard: bool,
+) -> (u32, Option<u32>) {
     let narrows = |after: u32, access: u32| {
         after & !SYNC_COMPUTE_SHADING != 0
             && after & SYNC_HAS_COMPUTE != 0
@@ -415,6 +432,10 @@ fn narrow_sync_after_for_dispatch(globals: &mut [Global], textures: &mut [Textur
     };
     let (mut n, mut deferred, mut any) = (0u32, 0u32, false);
     for g in globals.iter_mut() {
+        if guard && !(g.sync[0] == SYNC_COMPUTE_SHADING && matches!(g.access[0], ACCESS_UNORDERED_ACCESS | ACCESS_COMMON))
+        {
+            continue;
+        }
         if narrows(g.sync[1], g.access[1]) {
             g.sync[1] = SYNC_COMPUTE_SHADING;
             deferred |= g.access[1];
@@ -423,6 +444,13 @@ fn narrow_sync_after_for_dispatch(globals: &mut [Global], textures: &mut [Textur
         }
     }
     for t in textures.iter_mut() {
+        if guard
+            && !(t.sync[0] == SYNC_COMPUTE_SHADING
+                && t.access[0] == ACCESS_UNORDERED_ACCESS
+                && t.layout[0] == LAYOUT_UNORDERED_ACCESS)
+        {
+            continue;
+        }
         if narrows(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
             t.sync[1] = SYNC_COMPUTE_SHADING;
             deferred |= t.access[1];
@@ -529,7 +557,7 @@ mod tests {
                 0,
             ),
         ];
-        let (n, deferred) = narrow_sync_after_for_dispatch(&mut k, &mut tx);
+        let (n, deferred) = narrow_sync_after_for_dispatch(&mut k, &mut tx, true);
         assert_eq!(n, 2);
         assert_eq!(k[0].sync[1], SYNC_COMPUTE_SHADING);
         assert_eq!(tx[0].sync[1], SYNC_COMPUTE_SHADING);
@@ -538,7 +566,41 @@ mod tests {
         assert_eq!(k[1].sync[1], SYNC_ALL);
         assert_eq!(k[2].sync[1], SYNC_EXECUTE_INDIRECT);
         let mut any = [Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }];
-        assert_eq!(narrow_sync_after_for_dispatch(&mut any, &mut []), (1, None));
+        assert_eq!(narrow_sync_after_for_dispatch(&mut any, &mut [], true), (1, None));
+    }
+
+    #[test]
+    fn sync_after_narrows_only_after_computes_unordered_writes() {
+        const SYNC_RENDER_TARGET: u32 = 0x40;
+        const ACCESS_RENDER_TARGET: u32 = 0x8;
+        let after = (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE);
+        let g = |sync, access| Global { sync: [sync, after.0], access: [access, after.1] };
+        let globals = [
+            g(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+            g(SYNC_COPY, ACCESS_COPY_DEST),
+            g(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+            g(SYNC_COMPUTE_SHADING, ACCESS_CONSTANT_BUFFER),
+            g(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS),
+        ];
+        let t = |sync, access, layout| tex([sync, after.0], [access, after.1], [layout, LAYOUT_SHADER_RESOURCE], 0);
+        let textures = [
+            t(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET),
+            t(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS),
+            t(SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+            t(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS),
+        ];
+        let (mut k, mut tx) = (globals, textures);
+        assert_eq!(narrow_sync_after_for_dispatch(&mut k, &mut tx, true), (2, Some(ACCESS_SHADER_RESOURCE)));
+        for (now, was) in k[..4].iter().zip(&globals) {
+            assert_eq!(now.sync, was.sync);
+        }
+        assert_eq!(k[4].sync, [SYNC_COMPUTE_SHADING; 2]);
+        for (now, was) in tx[..3].iter().zip(&textures) {
+            assert_eq!(now.sync, was.sync);
+        }
+        assert_eq!(tx[3].sync, [SYNC_COMPUTE_SHADING; 2]);
+        let (mut k, mut tx) = (globals, textures);
+        assert_eq!(narrow_sync_after_for_dispatch(&mut k, &mut tx, false).0, 9);
     }
 
     #[test]

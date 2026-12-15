@@ -1339,10 +1339,146 @@ fn barrier_merge_enabled() -> bool {
     *ON.get_or_init(|| !matches!(std::env::var("LARP_BARRIER_MERGE").ok().as_deref().map(str::trim), Some("0")))
 }
 
-/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
-/// in place within a single call, collapsing to `[FULL]` when `FULL` is present.
+/// Whether adjacent redundant global barriers are chain-collapsed within a
+/// single `Barrier()` call (`jaxe v2026.12.14.1`; default on when merge is on,
+/// `LARP_BARRIER_CHAIN_COLLAPSE=0` turns it off).
+fn barrier_chain_collapse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    barrier_merge_enabled()
+        && *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_BARRIER_CHAIN_COLLAPSE").ok().as_deref().map(str::trim),
+                Some("0") | Some("off") | Some("OFF")
+            )
+        })
+}
+
+/// Whether conservative `SYNC_ALL` masks on title global barriers are narrowed
+/// to the shader/copy stages their accesses name (`jaxe v2026.12.14.1`; default
+/// on when merge is on, `LARP_BARRIER_NARROW_SYNC=0` turns it off).
+fn barrier_narrow_sync_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    barrier_merge_enabled()
+        && *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_BARRIER_NARROW_SYNC").ok().as_deref().map(str::trim),
+                Some("0") | Some("off") | Some("OFF")
+            )
+        })
+}
+
+/// Drops adjacent global barrier `Y` when previous `X` already orders everything
+/// `Y` waits for and everything `Y` orders after (`X.sync[1]` covers `Y.sync[0]`
+/// and `Y.sync[1]`, and `X.access[1]` covers `Y.access[0]`), skipping split entries.
+fn collapse_global_chains(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
+    let mut chain_len = 1usize;
+    for i in 1..kept.len() {
+        let prev = kept[chain_len - 1];
+        let curr = kept[i];
+        if !has_split(prev)
+            && !has_split(curr)
+            && sync_covers(prev.sync[1], curr.sync[0])
+            && access_covers(prev.access[1], curr.access[0])
+            && sync_covers(prev.sync[1], curr.sync[1])
+        {
+            continue;
+        }
+        kept[chain_len] = curr;
+        chain_len += 1;
+    }
+    kept.truncate(chain_len);
+}
+
+/// Narrows conservative `SYNC_ALL` masks on kept global barriers to the stages
+/// their accesses name (`jaxe v2026.12.14.1`, rules R1–R4):
+/// - R1: UAV -> UAV with `SYNC_ALL` -> `SYNC_ALL_SHADING`
+/// - R2: pure SR -> pure SR (not `SR | COPY_SOURCE`) with `SYNC_ALL` -> `SYNC_ALL_SHADING`
+/// - R3: shader-only accesses, one side `SYNC_ALL`, other side shading-only -> `SYNC_ALL_SHADING`
+/// - R4: copy-only accesses with `SYNC_ALL` -> `SYNC_COPY`
+/// Never touches `FULL`, indirect-ordering, `COMMON`, `NO_ACCESS`, split entries,
+/// or fixed-function `RENDER_TARGET` / `DEPTH_STENCIL_WRITE` accesses.
+fn narrow_global_sync_with(kept: &mut [Global], enabled: bool) {
+    if kept.is_empty() || !enabled {
+        return;
+    }
+    const SHADER_ONLY: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
+    const COPY_ONLY: u32 = ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    const SHADING_STAGES: u32 = SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING | 0x8 /* VERTEX */ | 0x10 /* PIXEL */;
+    const NON_SHADING_SYNC: u32 = SYNC_COPY | 0x400 /* RESOLVE */ | SYNC_EXECUTE_INDIRECT;
+    const FIXED_FUNCTION_ACCESS: u32 = 0x8 /* RENDER_TARGET */ | 0x20 /* DEPTH_STENCIL_WRITE */;
+
+    for g in kept.iter_mut() {
+        if *g == FULL
+            || has_split(*g)
+            || g.orders_indirect()
+            || g.access[0] == ACCESS_COMMON
+            || g.access[1] == ACCESS_COMMON
+            || g.access[0] == ACCESS_NO_ACCESS
+            || g.access[1] == ACCESS_NO_ACCESS
+            || (g.access[0] & FIXED_FUNCTION_ACCESS != 0)
+            || (g.access[1] & FIXED_FUNCTION_ACCESS != 0)
+        {
+            continue;
+        }
+        let [a0, a1] = g.access;
+        let [s0, s1] = g.sync;
+
+        // R4: copy-only accesses -> SYNC_COPY
+        if (a0 | a1) & !COPY_ONLY == 0 {
+            if s0 == SYNC_ALL {
+                g.sync[0] = SYNC_COPY;
+            }
+            if s1 == SYNC_ALL {
+                g.sync[1] = SYNC_COPY;
+            }
+            continue;
+        }
+
+        // R1: both sides UAV -> SYNC_ALL_SHADING
+        if a0 == ACCESS_UNORDERED_ACCESS && a1 == ACCESS_UNORDERED_ACCESS {
+            if s0 == SYNC_ALL && s0 & NON_SHADING_SYNC == 0 {
+                g.sync[0] = SYNC_ALL_SHADING;
+            }
+            if s1 == SYNC_ALL && s1 & NON_SHADING_SYNC == 0 {
+                g.sync[1] = SYNC_ALL_SHADING;
+            }
+            continue;
+        }
+
+        // R2: both sides pure SR -> SYNC_ALL_SHADING
+        if a0 == ACCESS_SHADER_RESOURCE && a1 == ACCESS_SHADER_RESOURCE {
+            if s0 == SYNC_ALL {
+                g.sync[0] = SYNC_ALL_SHADING;
+            }
+            if s1 == SYNC_ALL {
+                g.sync[1] = SYNC_ALL_SHADING;
+            }
+            continue;
+        }
+
+        // R3: shader-only accesses with one side SYNC_ALL and the other shading-only
+        if (a0 & !SHADER_ONLY == 0) && (a1 & !SHADER_ONLY == 0) {
+            let shading_only = |s: u32| s != SYNC_ALL && s & SHADING_STAGES != 0 && s & !SHADING_STAGES == 0;
+            if s0 == SYNC_ALL && shading_only(s1) {
+                g.sync[0] = SYNC_ALL_SHADING;
+            } else if s1 == SYNC_ALL && shading_only(s0) {
+                g.sync[1] = SYNC_ALL_SHADING;
+            }
+        }
+    }
+}
+
+/// Deduplicates, same-sync merges, subsumption-prunes, chain-collapses, and
+/// narrows `Global` barriers in place within a single call.
 fn dedup_globals(kept: &mut Vec<Global>) {
     dedup_globals_with(kept, barrier_merge_enabled());
+    if barrier_chain_collapse_enabled() {
+        collapse_global_chains(kept);
+    }
+    narrow_global_sync_with(kept, barrier_narrow_sync_enabled());
 }
 
 fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
@@ -2120,5 +2256,55 @@ mod tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    #[test]
+    fn narrow_global_sync_rules_r1_to_r4_and_guards() {
+        let g = |sync, access| Global { sync, access };
+        let mut items = vec![
+            // R1: UAV -> UAV
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]),
+            // R2: pure SR -> pure SR
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]),
+            // R2 guard: SR | COPY_SOURCE must stay SYNC_ALL
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]),
+            // R3: UAV -> SR with one side COMPUTE_SHADING
+            g([SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]),
+            // R4: copy-only -> SYNC_COPY
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]),
+            // Guards: FULL, COMMON, RENDER_TARGET, indirect untouched
+            FULL,
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS]),
+            g([SYNC_ALL, SYNC_ALL], [0x8 /* RENDER_TARGET */, ACCESS_SHADER_RESOURCE]),
+            g([SYNC_ALL, SYNC_EXECUTE_INDIRECT], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]),
+        ];
+        narrow_global_sync_with(&mut items, true);
+        assert_eq!(items[0].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(items[1].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(items[2].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(items[3].sync, [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(items[4].sync, [SYNC_COPY, SYNC_COPY]);
+        assert_eq!(items[5], FULL);
+        assert_eq!(items[6].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(items[7].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(items[8].sync, [SYNC_ALL, SYNC_EXECUTE_INDIRECT]);
+    }
+
+    #[test]
+    fn collapse_global_chains_drops_covered_adjacent_entries() {
+        let g = |sync, access| Global { sync, access };
+        let mut chain = vec![
+            g([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]),
+            g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]),
+        ];
+        collapse_global_chains(&mut chain);
+        assert_eq!(chain.len(), 1);
+
+        let mut kept = vec![
+            g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]),
+            g([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]),
+        ];
+        collapse_global_chains(&mut kept);
+        assert_eq!(kept.len(), 2);
     }
 }

@@ -304,6 +304,9 @@ float eval_contact_step(
     }
 }
 
+// [WaveSize(32)] (jaxe v2026.12.14.1): wave exchange uses groupshared + group barriers
+// keyed by gi>>6 (console wave), not host wave intrinsics, doubling SIMD occupancy on RDNA 4.
+[WaveSize(32)]
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 {

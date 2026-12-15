@@ -14999,6 +14999,36 @@ impl Host {
         }
     }
 
+    /// Keeps the display and system awake for the rest of the run when playing
+    /// with a controller alone (iceboerg amd-4.7.3, fork issue 1107).
+    /// `LARP_KEEP_DISPLAY_ON=0` leaves Windows its idle timers.
+    fn keep_display_on() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        const ES_SYSTEM_REQUIRED: u32 = 0x1;
+        const ES_DISPLAY_REQUIRED: u32 = 0x2;
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            if std::env::var("LARP_KEEP_DISPLAY_ON").is_ok_and(|v| v.trim() == "0") {
+                return;
+            }
+            let made = std::thread::Builder::new().name("larp-awake".into()).spawn(|| {
+                // SAFETY: plain Win32 call setting execution state for this parked thread.
+                let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+                tracing::info!(set = before != 0, "window: Windows keeps the display on for the rest of the run");
+                loop {
+                    std::thread::park();
+                }
+            });
+            if made.is_err() {
+                tracing::warn!("window: no thread to keep the display on; Windows keeps its timers");
+            }
+        });
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -15009,6 +15039,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        Self::keep_display_on();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
