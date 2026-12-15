@@ -51,6 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+mod plan;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -822,7 +824,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut pending: Vec<Pending> = Vec::new();
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -834,9 +836,18 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // Most announcements are wholly CPU-owned; avoid a 1-element Vec
+            // allocation inside the shared lock on every write.
+            let single = [(from, to)];
+            let split;
+            let pieces = if feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
+                split = outside(from, to, &feed.cards_own);
+                split.as_slice()
+            } else {
+                &single[..]
+            };
             let mut kept = 0;
-            for (a, b) in pieces {
+            for &(a, b) in pieces {
                 match feed.queue(start, a, b, &mut made, Some(&mut pending)) {
                     Ok(()) => {
                         kept += b - a;
@@ -865,7 +876,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         for p in pending.drain(..) {
             p.take();
         }
@@ -2025,18 +2038,47 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
-            upload: None,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
+    // LARP_RESOLVE_UPLOADS (default on; `0` disables): resolve overlapping
+    // staged writes in the card's heap to the newest writer before recording
+    // D3D12 copies, so each overlapping byte is copied once (plan.rs).
+    static RESOLVE: OnceLock<bool> = OnceLock::new();
+    let resolve = *RESOLVE.get_or_init(|| std::env::var_os("LARP_RESOLVE_UPLOADS").is_none_or(|v| v != "0"));
+    let copies: Vec<CopyUp> = if resolve && queued.len() > 1 {
+        thread_local! {
+            static PLAN: std::cell::RefCell<plan::Plan> = std::cell::RefCell::default();
+        }
+        PLAN.with_borrow_mut(|plan| {
+            plan.build(queued.len(), |i| (queued[i].at, queued[i].len));
+            plan.spans
+                .iter()
+                .map(|span| {
+                    let q = &queued[span.index];
+                    CopyUp {
+                        class: CopyClass::Heap,
+                        to: buffer.clone(),
+                        from: q.buffer.clone(),
+                        upload: None,
+                        offset: q.offset + (span.at - q.at),
+                        at: span.at,
+                        len: span.len,
+                    }
+                })
+                .collect()
         })
-        .collect();
+    } else {
+        queued
+            .iter()
+            .map(|q| CopyUp {
+                class: CopyClass::Heap,
+                to: buffer.clone(),
+                from: q.buffer.clone(),
+                upload: None,
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            })
+            .collect()
+    };
     host.copy_send(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
