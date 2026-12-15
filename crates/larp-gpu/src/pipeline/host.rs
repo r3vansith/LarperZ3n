@@ -1843,13 +1843,13 @@ mod root_sig_tests {
     fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes() {
         for slot in [larp_shader::emit::SLOT_STRIDES, larp_shader::emit::SLOT_SHIFTS] {
             assert_eq!(
-                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, false),
                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
             );
         }
         for slot in [0u8, 1, 7, 15] {
             assert_eq!(
-                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot, false),
                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
             );
         }
@@ -1860,7 +1860,7 @@ mod root_sig_tests {
             larp_shader::emit::sites::SLOT_RTAS,
         ] {
             assert_eq!(
-                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, false),
                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
             );
         }
@@ -1873,7 +1873,7 @@ mod root_sig_tests {
             crate::rt::SLOT_POOL,
         ] {
             assert_eq!(
-                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot, false),
                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
             );
         }
@@ -1892,7 +1892,7 @@ mod root_sig_tests {
                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                     ShaderRegister: u32::from(slot),
                     RegisterSpace: 1,
-                    Flags: root_descriptor_flags(kind, slot),
+                    Flags: root_descriptor_flags(kind, slot, false),
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
