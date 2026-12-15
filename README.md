@@ -14,25 +14,25 @@ An AMD RDNA 4 & Zen 3-tuned fork of [`larpcity/larp`](https://github.com/larpcit
 
 ## Quick Start (Recommended)
 
-1. Download the latest release (**`v0.3.0`** / internal milestone `v0.12.0`) from [**Releases**](https://github.com/r3vansith/LarperZ3n/releases/latest):
+1. Download the latest release (**`v0.4.0`** / internal milestone `v0.13.0`) from [**Releases**](https://github.com/r3vansith/LarperZ3n/releases/latest):
    - **`larperzen-x86-64-v3.exe`** — Universal modern x86-64 build (AVX2 / BMI2 — Intel Haswell+ / AMD Zen+).
    - **`larperzen-znver3.exe`** — Native Zen 3 build (`-C target-cpu=znver3`, AMD Ryzen 5000+).
    - **`SHA256SUMS.txt`** — Verifiable checksums for all release binaries.
 2. Pair optionally with [**PUNKSCALER**](https://github.com/r3vansith/punkscaler) (`winmm.dll`) as a strictly decoupled external plugin for **OpenSR / FSR 4**, keeping `[Spoofing] Dxgi = false` in `OptiScaler.ini`.
-3. **Shader Cache (`VSH5`):** Updating from `v0.2.0` (`v0.8.1-ola10c`) triggers **1 controlled shader cache rebuild** (`~25 s` for ~94.6k pipelines on 6C/12T).
+3. **Shader Cache (`VSH5`):** Updating from `v0.3.0` (`v0.12.0`) triggers **1 controlled shader cache rebuild** (`~25 s` for ~97.7k pipelines on 6C/12T) due to `LARP_AMD_PLAIN_BRANCHES`, entry-block sampler handle caching, and Wave32 RT local shadow fixes.
 
 ---
 
-## Verified Benchmarks (AMD RDNA 4 + Zen 3 — `v0.3.0` / `v0.12.0`)
+## Verified Benchmarks (AMD RDNA 4 + Zen 3 — `v0.4.0` / `v0.13.0`)
 
 Tested on **AMD Radeon RX 9060 XT 16 GB (RDNA 4 / `gfx1200`)** + **AMD Ryzen 5 5600 (6C/12T Zen 3)** + **32 GB DDR4** + **Windows 11** paired with PUNKSCALER (`winmm.dll`, `Dxgi = false`, OpenSR / FSR 4, **`Normal`** CPU priority, `0` errors, `0` TDRs):
 
 | Scene / Metric | Measured Result |
 |---|---|
-| Dense city floor (`9.7k–11.7k draws/frame`) | **`24.7–29.1 FPS`** (`28.0 FPS` @ `10,868 draws`, `29.1 FPS` @ `9,731 draws`, GPU `82–96% busy`) |
-| Mid-density scenes (`5.6k–7.9k draws/frame`) | **`30.4–33.1 FPS`** (`0` crashes, `0` dropped pipelines) |
-| CPU `preparing` (`7.5k–8.9k draws/frame`) | **`6.4–7.7 ms`** (`8.1 ms` at `11,204 draws/frame` peak) |
-| ReBAR `GPU_UPLOAD` staging (`#6738`) | **`182 MB`** card-mapped VRAM, copies **`0.0–0.1 ms`** (`0.2–0.3 MB/frame`) |
+| **1440p FSR Balanced / Quality** (dense `>=6k draws/frame`) | **`26.9–27.9 FPS` median** (`p10 23.2–24.6`, max `35.0 FPS`, vs `18.9 FPS` pre-Ola 14 baseline) |
+| **1080p Native** (dense `>=6k` / mid `3k–6k` draws) | **`31.5–31.7 FPS` dense** / **`37.6–44.7 FPS` mid** (`3.4–4.0 ms` prep) |
+| CPU `preparing` (1440p in-world avg / dense) | **`6.9 ms`** avg / **`8.2–8.6 ms`** dense (`card busy` down from `99%` to `79–84%`) |
+| VRAM peak (1440p) & ReBAR `GPU_UPLOAD` (`#6738`) | **`12.88 GB` peak** (`-2.3 GB` vs pre-Ola 14 `15.19 GB`), **`182 MB`** ReBAR staging, copies **`0.0–0.1 ms`** |
 
 ---
 
@@ -47,17 +47,18 @@ Tested on **AMD Radeon RX 9060 XT 16 GB (RDNA 4 / `gfx1200`)** + **AMD Ryzen 5 5
   - Reverted `#518` auto-TAA override (eliminates grainy facade/palm shadows under FSR/OpenSR/DLSS/XeSS).
   - All 4 `CS_ShadowRenderTiledMiscHair*` shaders added to AMD `LARP_NATIVE_WAVE64` (eliminates blocky hair/fur shadows).
   - Headlight/emissive shimmer fix (`#3834`), `LARP_INTERP_HIGH_HALF=1`, `LARP_FOG_TILE_BOUNDS=1`, `LARP_ANISO_16=1`, `LARP_AMD_GLASS_PREPASS=1`, and `LARP_KILLS_GO_ON=all`.
-- **`VSH5` cache & `CardConstPool`:** Preserved sidecars, narrowed Enhanced Buffer Barriers, and `SYNC_CLEAR_UAV = 0x8000` fix (`LARP_PROMOTE_BINDINGS=0` by default on RDNA 4).
+- **`VSH5` cache, AMD plain branches & sampler caching:** `LARP_AMD_PLAIN_BRANCHES` (default ON on AMD; folds negated-bit branches and fixes direct-sunlight shadow miscompilation), entry-block immediate sampler handle caching, `Rule::WaveWide` for local RT shadow shaders (`0x2620618869072a85`, `0xeb9a057a81d18c42`), 7 retired legacy ray-walking replacement shaders removed, and `LARP_PROMOTE_BINDINGS` now opt-in (**default OFF**) in the binary itself.
 
-### 2. CPU Hot-Path, Intra-Queue Barriers & ReBAR
-- **32 MiB ReBAR `GPU_UPLOAD` arenas (`#6738`):** Card-mapped staging on native Windows (capped at 80% VRAM).
-- **Intra-queue barrier pruning:** `BARRIER_DEDUP`, `TEX_DEDUP`, `CROSS_DEDUP`, `RANGE_DEDUP`, `NARROW_SYNC`, `CHAIN_COLLAPSE`, `Read→Read` drop, per-buffer RT `PostCopyBarriers` (`#6757`), and `LARP_SYNC_AFTER_GUARD`.
-- **6-core Zen 3 hot-path cuts:** Lock-free `titleviews.rs` seqlock (`#1260`/`#1926`), `SingleSlots` 64, `#[repr(C)] TablePlan` in CL0, flat `SHAPE_PAGES` + 512 64 B `Stripe`s, `Pending::fast_ready`, SSE2 `safecopy` (`<= 1 KiB`), `mimalloc` v3, `LARP_UPLOAD_POOL`, LPT subrender scheduling, and `Normal` default process priority.
+### 2. CPU Hot-Path, Streaming, Audio & ReBAR
+- **32 MiB ReBAR `GPU_UPLOAD` arenas (`#6738`):** Card-mapped staging on native Windows (capped at 80% VRAM) + `heapfeed/plan.rs` $O(n \log n)$ overlap sweep (`LARP_RESOLVE_UPLOADS`) + fast-path `written()` + off-lock staged view retirement (`#6491`).
+- **DirectStorage & I/O streaming:** Sequential `PrefetchVirtualMemory` (`LARP_DSTORAGE_PREFETCH`), direct in-place BCPack cache reads (`LARP_DSTORAGE_HIT_DIRECT`), thundering-herd-free `dstorage::publish()`, buffered read-only opens (`LARP_FILE_BUFFERED`), and 4-way batched AVX2+FMA DSP audio convolver.
+- **RT & intra-queue barrier pruning:** Async static BLAS compaction (`LARP_RT_STATIC_COMPACT`), `indirect::SPLIT=4` (4K FinalGather), `BARRIER_DEDUP`, `TEX_DEDUP`, `CROSS_DEDUP`, `RANGE_DEDUP`, `NARROW_SYNC`, `CHAIN_COLLAPSE`, `Read→Read` drop, per-buffer RT `PostCopyBarriers` (`#6757`), and `LARP_SYNC_AFTER_GUARD`.
+- **6-core Zen 3 hot-path cuts:** Lock-free `titleviews.rs` seqlock (`#1260`/`#1926`), `SingleSlots` 64, `#[repr(C)] TablePlan` in CL0, flat `SHAPE_PAGES` + 512 64 B `Stripe`s, `Pending::fast_ready`, SSE2 `safecopy` (`<= 1 KiB`), `mimalloc` v3, `LARP_UPLOAD_POOL`, LPT subrender scheduling, `callhook` 16B `rsp` alignment, `LARP_BUFOBJ_WRITE_EARLY`, `xasync` `CallState::retiring` (`#6493`), and `Normal` default process priority.
 
 ### 3. Stability & Code Hygiene
 - **Race-free readbacks (`dlih 1.4.2`):** `upload_snapshot` seqlock with `Acquire`/`Release` ordering and `resend` flag in `copyback/readbacks.rs` and `shadow.rs`.
 - **Pipeline compile watchdog (`iceboerg 4.7.3`):** `HOLD_STUCK = 180s` guard in `pipeline/make.rs` plus `keep_display_on` during controller play.
-- **Verified build health:** `358/358` `larp-gpu` unit tests passing and **0 compiler warnings** in `larp-gpu` and `apps/larp`.
+- **Verified build health:** `361/361` `larp-gpu`, `261/261` `larp-shader` translator, and `33/33` `larp-hle` unit tests passing with **0 compiler warnings across the entire workspace**.
 
 ---
 

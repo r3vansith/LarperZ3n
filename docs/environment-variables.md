@@ -161,7 +161,14 @@ Variables added or tuned specifically in **LarperZ3n** (Windows 11, AMD RDNA 4 /
 | Variable | Values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `LARP_RDNA_FLOAT` | bitmask (`0x0`..`0xf`) | `0xf` (on RDNA hosts) | Enables native RDNA float lowering (`v_fract_f32`, `v_mul_legacy_f32`, `max_min`, `med3`). |
-| `LARP_PROMOTE_BINDINGS` | `0`, `1` | `0` in launcher *(1 in binary until Ola 14C)* | Promotes frequent CBV/SRV bindings to root descriptors (`VSH5`). **Keep `0` on AMD RDNA 4** (`1` causes 4× copies and `0x887A0006`). |
+| `LARP_PROMOTE_BINDINGS` | `0`, `1` | `0` (opt-in) | Promotes frequent CBV/SRV bindings to root descriptors (`VSH5`). **Default OFF** since `v0.4.0` (`1` causes 4× copies, `-10 fps`, and `0x887A0006` on AMD RDNA 4). |
+| `LARP_AMD_PLAIN_BRANCHES` | `0`, `1` | `1` on AMD | Folds conditional branches on negated bits (`xor cond, true`) into plain branches with swapped targets (`ravana e1be855ad`). Fixes AMD direct-sunlight shadow miscompilation and shrinks DXIL. Part of the shader cache key. |
+| `LARP_RESOLVE_UPLOADS` | `0`, `1` | `1` | Enables the $O(n \log n)$ `heapfeed/plan.rs` overlap resolver (`jaxe`) for per-frame buffer uploads. |
+| `LARP_RT_STATIC_COMPACT` | `0`, `1` | `1` | Compacts static ray-tracing BLAS asynchronously (`vodka-amd`) to trim VRAM footprint. |
+| `LARP_FILE_BUFFERED` | `0`, `1` | `1` | Drops `FILE_FLAG_NO_BUFFERING` / `RANDOM_ACCESS` on non-overlapped read-only opens (`darner`) so Windows file cache accelerates asset streaming. |
+| `LARP_DSTORAGE_PREFETCH` | `0`, `1` | `1` | Prefetches sequential DirectStorage reads via `PrefetchVirtualMemory` (`vodka-amd`). |
+| `LARP_DSTORAGE_HIT_DIRECT` | `0`, `1` | `1` | Reads cached BCPack buffer hits directly into destination mip buffers with in-place CRC check (`vodka-amd`), avoiding intermediate staging copies. |
+| `LARP_BUFOBJ_WRITE_EARLY` | `0`, `1` | `1` | Flushes title buffer-object writes early (`gimzzy`) to avoid stale reads on rapid streaming transitions. |
 | `LARP_OPT_RECORD_PRIORITY` | `0`, `1` | `1` | Boosts command-recording worker threads inside a `Normal` process priority class without starving Windows/audio. |
 | `LARP_STORAGE_PRIORITY` | `normal`, `below_normal` | `normal` | Sets Windows thread priority for DirectStorage decompression workers (`below_normal` smooths 1% lows on saturated CPUs; `normal` minimizes texture pop-in). |
 | `LARP_SUBRENDER_WORKERS` | `<int>` | `6` (launcher) | Number of subrender recording workers (6 workers + LPT is tuned for 6C/12T Zen 3 SMT). |
