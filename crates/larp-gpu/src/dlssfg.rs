@@ -224,6 +224,7 @@ impl Generator {
         }
     }
 
+    #[allow(dead_code)]
     fn is_ngx(self) -> bool {
         self == Generator::Dlss || self.custom_ngx_rel_path().is_some()
     }
@@ -3058,6 +3059,7 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
     })
 }
 
+#[allow(dead_code)]
 impl ForStreamline {
     /// The frame's jitter, in render pixels.
     pub(crate) fn jitter(&self) -> [f32; 2] {

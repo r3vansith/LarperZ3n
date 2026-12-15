@@ -2220,6 +2220,17 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_can_wave64(o1.WaveLaneCountMax >= 64);
             larp_shader::emit::set_host_max_wave(effective_wave);
+            let rdna = larp_shader::emit::host_is_amd()
+                && o1.WaveLaneCountMin == 32
+                && o1.WaveLaneCountMax == 64;
+            larp_shader::emit::set_host_rdna(rdna);
+            if rdna {
+                tracing::info!(
+                    forms = larp_shader::emit::host_rdna_float(),
+                    "host device: AMD RDNA float forms active: {:#x} of 0xf (LARP_RDNA_FLOAT; NVIDIA unaffected)",
+                    larp_shader::emit::host_rdna_float()
+                );
+            }
         }
         // Switch off D3D12 background shader recompilation threads (`LARP_D3D12_BACKGROUND=1` leaves them on).
         crate::background::at_device(&device);

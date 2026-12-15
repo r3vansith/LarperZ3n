@@ -181,11 +181,13 @@ pub(super) fn count(what: usize) {
 }
 
 /// [`COUNTS`], in their order.
+#[allow(dead_code)]
 pub(crate) fn counts() -> [u64; 5] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
 
 /// The bytes of a page's entries.
+#[allow(dead_code)]
 pub(crate) fn page_bytes() -> u64 {
     (PAGE * size_of::<Slot>() + size_of::<Free>()) as u64
 }
@@ -243,16 +245,19 @@ impl Entries {
     }
 
     /// Entries ever made.
+    #[allow(dead_code)]
     pub(super) fn len(&self) -> u32 {
         self.len
     }
 
     /// Entries free for reuse.
+    #[allow(dead_code)]
     pub(super) fn free_len(&self) -> usize {
         self.free_len
     }
 
     /// Pages whose entries are held.
+    #[allow(dead_code)]
     pub(super) fn pages_held(&self) -> usize {
         self.pages.iter().filter(|p| matches!(p, Page::Made { .. })).count()
     }
@@ -296,6 +301,7 @@ impl Entries {
     }
 
     /// Every entry's generation, by index (`super::keptsweep`).
+    #[allow(dead_code)]
     pub(super) fn generations(&self) -> Vec<u32> {
         let len = self.len as usize;
         let mut all = Vec::with_capacity(len);
@@ -484,6 +490,7 @@ impl Entries {
     }
 
     /// Gives back every page held empty (the memory watch's trim).
+    #[allow(dead_code)]
     pub(super) fn give_back_spares(&mut self) -> usize {
         let before = self.pages_held();
         while let Some(p) = self.emptied.pop_front() {
@@ -494,6 +501,7 @@ impl Entries {
 
     /// The bytes held for the entries (pages, the list of pages, the bits
     /// of free entries, an estimate).
+    #[allow(dead_code)]
     pub(super) fn bytes(&self) -> u64 {
         self.pages_held() as u64 * page_bytes()
             + (self.pages.capacity() * size_of::<Page>()) as u64

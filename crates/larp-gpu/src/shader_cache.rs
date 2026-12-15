@@ -88,6 +88,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
             larp_shader::emit::host_float_bits() as u8,
+            larp_shader::emit::host_rdna_float() as u8,
             u8::from(larp_shader::emit::smem_vec()),
             u8::from(larp_shader::emit::shader_d2()),
             u8::from(larp_shader::emit::vodka_passes()),

@@ -334,6 +334,7 @@ fn worker() {
 }
 
 /// With the frame line: over `frames` frames since the last.
+#[allow(dead_code)]
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;

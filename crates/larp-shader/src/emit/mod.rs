@@ -131,8 +131,8 @@ pub use lower::{
     bvh_fences_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna4,
     host_native_f16_override, host_uses_native_f16, host_uses_wave32, mesh_wave32_enabled,
     parse_host_native_f16_env, promote_bindings_enabled, resolve_host_native_f16,
-    root_budget_guard, set_host_amd, set_host_can_wave64, set_host_max_wave, set_host_rdna4,
-    set_host_uses_native_f16, with_promote_cbvs_disabled,
+    root_budget_guard, set_host_amd, set_host_can_wave64, set_host_max_wave, set_host_rdna,
+    set_host_rdna4, set_host_uses_native_f16, with_promote_cbvs_disabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -145,6 +145,49 @@ pub use shader::{
     heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+
+/// Bit flags for [`rdna_float`] (`LARP_RDNA_FLOAT`, ported from `vodka-amd` `efff93ceb`).
+pub mod rdna {
+    /// `v_max_f32` / `v_min_f32`: host FMax/FMin without signed-zero normalization.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32`: plain product when finite/non-zero, or single compare when one factor can be 0/NaN/Inf.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` between two ordered constants: minimum of maximum.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: host Frc as-is (RDNA native `v_fract_f32` never reaches 1.0).
+    pub const FRACT: u32 = 8;
+    /// All RDNA float forms enabled.
+    pub const ALL: u32 = 15;
+}
+
+/// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as
+/// single RDNA-native host operations (`LARP_RDNA_FLOAT`, bitmask of [`rdna`]; all on by
+/// default on RDNA hosts, `0` on non-RDNA hosts).
+pub fn rdna_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let Some(raw) = std::env::var("LARP_RDNA_FLOAT").ok() else {
+            return rdna::ALL;
+        };
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("off") || s == "0" {
+            return 0;
+        }
+        if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("on") {
+            return rdna::ALL;
+        }
+        let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => s.parse::<u32>().ok(),
+        };
+        parsed.map_or(rdna::ALL, |v| v & rdna::ALL)
+    })
+}
+
+/// The bits of [`rdna_float`] active on this host (`0` on non-RDNA hosts): for the shader cache key.
+pub fn host_rdna_float() -> u32 {
+    lower::host_rdna()
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

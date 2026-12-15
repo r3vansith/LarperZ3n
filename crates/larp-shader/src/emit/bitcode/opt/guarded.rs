@@ -185,7 +185,7 @@ impl Module {
                 let types_ok = body[start..end].iter().all(|&id| {
                     matches!(
                         self.types[self.insts[id as usize].ty.0 as usize],
-                        TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
+                        TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
                     )
                 });
                 if types_ok {
@@ -236,6 +236,7 @@ impl Module {
                 if self.material_read(id).is_some()
                     || name.starts_with("dx.op.textureLoad.")
                     || name.starts_with("dx.op.sampleLevel.")
+                    || name.starts_with("dx.op.sampleGrad.")
                     || name.starts_with("dx.op.sampleCmpLevelZero.")
                     || name.starts_with("dx.op.textureGather.")
                     || name.starts_with("dx.op.textureGatherCmp.")
