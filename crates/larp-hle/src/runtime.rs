@@ -212,21 +212,31 @@ pub fn use_console_timers() {
     } else {
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: control_mask,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    // SAFETY: plain process settings.
     unsafe {
-        let ok = SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        if !keep_ecoqos && ok != 0 {
+        let apply = |mask: u32| -> bool {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: mask,
+                StateMask: 0,
+            };
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            ) != 0
+        };
+        if keep_ecoqos {
+            apply(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+        } else if apply(control_mask) {
             tracing::info!("power throttling: opted out of Windows EcoQoS (LARP_ECOQOS=1 restores default)");
+        } else {
+            // Preserve the 1 ms mixer timer opt-out if the combined call is rejected (vodka 4d323f030).
+            if apply(PROCESS_POWER_THROTTLING_EXECUTION_SPEED) {
+                tracing::info!("power throttling: opted out of Windows EcoQoS (LARP_ECOQOS=1 restores default)");
+            }
+            apply(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
         }
         timeBeginPeriod(1);
     }

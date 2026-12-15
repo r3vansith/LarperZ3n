@@ -616,16 +616,38 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// One page of densely packed immutable [`Shape`] entries written sequentially
+/// under [`VIEWS`]' lock before [`SHAPE_COUNT`] is published with `Release`
+/// (vodka-amd 728a5e5ee).
+struct ShapePage([std::cell::UnsafeCell<std::mem::MaybeUninit<Shape>>; SHAPE_PAGE]);
+// SAFETY: each slot `at` is written once under `VIEWS` lock before `SHAPE_COUNT`
+// advances to `at + 1` with `Release`, and is read-only thereafter.
+unsafe impl Sync for ShapePage {}
+
+/// Number of published shapes in [`SHAPE_PAGES`].
+static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
-/// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
-    [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
+/// number, and stays: a record's shape is read with no lock ([`shape_at`])
+/// without per-entry `OnceLock` state or nested pointer checks.
+static SHAPE_PAGES: [std::sync::atomic::AtomicPtr<ShapePage>; SHAPES / SHAPE_PAGE] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPES / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
+#[inline]
 fn shape_at(n: usize) -> Option<&'static Shape> {
-    SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
+    if n >= SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let page = SHAPE_PAGES.get(n / SHAPE_PAGE)?.load(std::sync::atomic::Ordering::Acquire);
+    if page.is_null() {
+        return None;
+    }
+    // SAFETY: `n < SHAPE_COUNT` (synchronized via Acquire/Release) guarantees
+    // `page` is valid for `'static` and slot `n % SHAPE_PAGE` was initialized.
+    unsafe { Some((*(*page).0.get_unchecked(n % SHAPE_PAGE)).get().cast::<Shape>().as_ref().unwrap_unchecked()) }
 }
 
 /// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
@@ -898,9 +920,23 @@ impl Views {
             return None;
         }
         let at = self.shapes;
-        let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
+        let page_idx = at / SHAPE_PAGE;
+        let mut page = SHAPE_PAGES[page_idx].load(std::sync::atomic::Ordering::Relaxed);
+        if page.is_null() {
+            // SAFETY: `[UnsafeCell<MaybeUninit<Shape>>; SHAPE_PAGE]` has no validity
+            // invariants, so allocating uninitialized on the heap avoids putting a
+            // ~118 KiB page on the thread stack.
+            let boxed: Box<ShapePage> = unsafe { Box::new_uninit().assume_init() };
+            page = Box::into_raw(boxed);
+            SHAPE_PAGES[page_idx].store(page, std::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: `VIEWS` lock serializes all writers and `at` has not yet been
+        // published through `SHAPE_COUNT`.
+        unsafe {
+            (*page).0[at % SHAPE_PAGE].get().write(std::mem::MaybeUninit::new(shape));
+        }
         self.shapes += 1;
+        SHAPE_COUNT.store(self.shapes, std::sync::atomic::Ordering::Release);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -1316,17 +1352,21 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
-#[repr(align(128))]
+#[repr(align(64))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+// 512 × 64 B = 32 KiB (fits in L1D / 6% of Zen 3 L2), while mixing 27 slot bits
+// so unrelated descriptors and equal offsets across heaps rarely collide (vodka-amd 728a5e5ee).
+const STRIPES: usize = 512;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 9) ^ (slot >> 18)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1352,14 +1392,11 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
-///
-/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
-/// on ordinary, unpreempted writes to other slots in the same stripe, producing
-/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
-/// still backing off to 1 ms when a writer is genuinely preempted.
-const READ_SPINS: u32 = 2048;
+/// Spin iterations in [`read_record`] before yielding or sleeping 1 ms
+/// (vodka 4d323f030: avoids burning SMT sibling cores on <=16T CPUs when a
+/// writer is preempted).
+const READ_YIELD: u32 = 64;
+const READ_SPINS: u32 = 128;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
@@ -1396,7 +1433,14 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
-            spin_loop();
+            if spins_left == READ_YIELD {
+                #[cfg(not(test))]
+                std::thread::yield_now();
+                #[cfg(test)]
+                spin_loop();
+            } else {
+                spin_loop();
+            }
         } else {
             sleep(std::time::Duration::from_millis(1));
         }

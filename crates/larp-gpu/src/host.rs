@@ -2487,6 +2487,29 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 256;
+/// Places of a list's `used_lately` texture-use fast cache (64 slots packed
+/// into single cache-line entries, vodka-amd 9322d7136).
+const USED_LATELY: usize = 64;
+
+#[repr(C)]
+struct UsedLately {
+    copy: std::sync::atomic::AtomicUsize,
+    wanted: std::sync::atomic::AtomicU32,
+}
+
+impl UsedLately {
+    const fn new() -> Self {
+        Self {
+            copy: std::sync::atomic::AtomicUsize::new(0),
+            wanted: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+#[inline(always)]
+fn used_lately_slot(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
 
 /// Bit flags for `HostList::used_mask`: tracks which optional per-list
 /// mutex-guarded containers were actually written since the last `clear()`,
@@ -2518,6 +2541,10 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Direct-mapped recent `(copy_ptr, wanted)` cache for [`HostList::uses`]
+    /// so repeat draws hitting the same MRTs/depth/SRV textures skip locking
+    /// `self.named` and hashing into `FastMap`, with both fields in one line.
+    used_lately: [UsedLately; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7300,6 +7327,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                used_lately: [const { UsedLately::new() }; USED_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -11397,6 +11425,9 @@ impl HostList {
         let used = self.used_mask.swap(0, Ordering::Relaxed);
         if used & USED_NAMED != 0 {
             self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for u in &self.used_lately {
+                u.copy.store(0, Ordering::Relaxed);
+            }
         }
         if used & USED_ENTRIES != 0 {
             self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11451,6 +11482,15 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let used_entry = &self.used_lately[used_lately_slot(copy_ptr)];
+        if cacheable
+            && used_entry.copy.load(Ordering::Relaxed) == copy_ptr
+            && used_entry.wanted.load(Ordering::Relaxed) == wanted
+        {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -11468,7 +11508,7 @@ impl HostList {
         let (before, _new) = {
             self.mark_used(USED_NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -11476,6 +11516,12 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if cacheable {
+                used_entry.wanted.store(wanted, Ordering::Relaxed);
+                used_entry.copy.store(copy_ptr, Ordering::Relaxed);
+            } else {
+                used_entry.copy.store(0, Ordering::Relaxed);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
