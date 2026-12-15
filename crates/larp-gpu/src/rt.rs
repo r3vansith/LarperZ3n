@@ -889,6 +889,9 @@ struct Structure {
     /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as its full build
     /// decoded them, which its updates take ([`Kept`]). A copy keeps its source's.
     indices: Option<Arc<Kept>>,
+    /// Submission number when `compacted_size()` was first observed for async static
+    /// BLAS compaction (`0` = not yet observed, `u64::MAX` = incompressible/skip).
+    compact_seen_at: AtomicU64,
 }
 
 /// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
@@ -2338,6 +2341,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            // Static prebuilt world BLASes: request post-build compacted size so
+            // `plan_static_compactions()` can shrink them asynchronously (~50% RT VRAM
+            // savings) without blocking rehydration. Updatable BLASes stay untouched.
+            if static_compact_enabled() && !job.top && (job.flags & 0x1) == 0 {
+                job.flags |= ALLOW_COMPACTION;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2508,6 +2517,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 updated,
                 indices: from_indices,
+                compact_seen_at: AtomicU64::new(0),
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3568,6 +3578,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compacted,
                     updated,
                     indices: job.kept.clone(),
+                    compact_seen_at: AtomicU64::new(0),
                 },
             );
             descs.push((
@@ -4189,6 +4200,179 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     if !unnamed.is_empty() {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// `LARP_RT_STATIC_COMPACT`: asynchronously compact static prebuilt world BLASes
+/// into smaller slab leases (default ON; set `0` to disable).
+fn static_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RT_STATIC_COMPACT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
+}
+
+/// Asynchronous compaction batch for static prebuilt world BLASes.
+pub(crate) struct StaticCompactions {
+    items: Vec<StaticCompactItem>,
+    old_leases: Vec<Arc<Lease>>,
+    keep_resources: Vec<ID3D12Resource>,
+}
+
+struct StaticCompactItem {
+    dest_key: u64,
+    src_gpu: u64,
+    src_size: u64,
+    new_lease: Arc<Lease>,
+}
+
+const COMPACT_STATIC_EVERY: u64 = 4;
+const COMPACT_STATIC_MAX_BYTES: u64 = 16 << 20;
+const COMPACT_STATIC_MAX_COUNT: usize = 64;
+
+pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
+    if !static_compact_enabled() {
+        return None;
+    }
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(COMPACT_STATIC_EVERY) {
+        return None;
+    }
+    if made().is_none() {
+        return None;
+    }
+    let finished = crate::host::finished();
+    let started = crate::host::started();
+    let mut candidates: Vec<(u64, u64, u64, u64, ID3D12Resource)> = Vec::new();
+    let mut budget = 0u64;
+    {
+        let m = map_read();
+        let Some(m) = m.as_ref() else { return None };
+        for (&dest_key, s) in m {
+            if candidates.len() >= COMPACT_STATIC_MAX_COUNT || budget >= COMPACT_STATIC_MAX_BYTES {
+                break;
+            }
+            if s.top || s.updatable || !s.compactable || s.lease.is_none() {
+                continue;
+            }
+            let seen_at = s.compact_seen_at.load(Ordering::Relaxed);
+            if seen_at == u64::MAX {
+                continue;
+            }
+            let Some(raw_compacted) = s.compacted_size() else { continue };
+            let compacted = raw_compacted.max(256).next_multiple_of(256);
+            if compacted + 1024 > s.size || compacted * 100 > s.size * 90 {
+                s.compact_seen_at.store(u64::MAX, Ordering::Relaxed);
+                continue;
+            }
+            if seen_at == 0 {
+                s.compact_seen_at.store(started.max(1), Ordering::Relaxed);
+                continue;
+            }
+            if finished < seen_at {
+                continue;
+            }
+            candidates.push((dest_key, s.gpu, s.size, compacted, s.resource.clone()));
+            budget += s.size;
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(candidates.len());
+    let mut keep_resources = Vec::with_capacity(candidates.len() * 2);
+    for (dest_key, src_gpu, src_size, compacted, src_res) in candidates {
+        let Some(new_lease) = Lease::take(compacted) else { break };
+        keep_resources.push(src_res);
+        keep_resources.push(new_lease.resource.clone());
+        items.push(StaticCompactItem {
+            dest_key,
+            src_gpu,
+            src_size,
+            new_lease: Arc::new(new_lease),
+        });
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(StaticCompactions { items, old_leases: Vec::new(), keep_resources })
+}
+
+impl StaticCompactions {
+    /// Records all `CopyRaytracingAccelerationStructure(COMPACT)` commands and
+    /// deduplicated post-copy UAV barriers onto `list`.
+    ///
+    /// # Safety
+    /// `list` is open on the graphics queue; every source and destination
+    /// resource lives until this submission finishes.
+    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> bool {
+        let Ok(l4) = list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+        let mut dst_ptrs: Vec<usize> = Vec::with_capacity(self.items.len());
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            // SAFETY: open list, source BLAS build retired (`seen_at <= finished`),
+            // destination `new_lease` has `len >= compacted_size`.
+            unsafe {
+                l4.CopyRaytracingAccelerationStructure(
+                    item.new_lease.gpu,
+                    item.src_gpu,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+            }
+            let ptr = item.new_lease.resource.as_raw() as usize;
+            if !dst_ptrs.contains(&ptr) {
+                dst_ptrs.push(ptr);
+                barriers.push(uav_barrier_for(&item.new_lease.resource));
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: open list, live destination slab buffers.
+            unsafe { l4.ResourceBarrier(&barriers) };
+        }
+        true
+    }
+
+    /// Publishes compacted leases into `MAP`, bumps `BOTTOMS`, and retires
+    /// source buffers & old leases safely behind the submission fence.
+    pub(crate) fn commit_and_retire(mut self) {
+        let mut swapped = 0u64;
+        let mut from_bytes = 0u64;
+        let mut to_bytes = 0u64;
+        {
+            let mut m = map();
+            if let Some(m) = m.as_mut() {
+                for item in &self.items {
+                    let Some(s) = m.get_mut(&item.dest_key) else { continue };
+                    if s.top || s.updatable || !s.compactable || s.gpu != item.src_gpu {
+                        continue;
+                    }
+                    s.resource = item.new_lease.resource.clone();
+                    s.gpu = item.new_lease.gpu;
+                    s.size = item.new_lease.len;
+                    s.compactable = false;
+                    s.compacted = None;
+                    s.updated = None;
+                    if let Some(old) = s.lease.replace(item.new_lease.clone()) {
+                        self.old_leases.push(old);
+                    }
+                    swapped += 1;
+                    from_bytes += item.src_size;
+                    to_bytes += item.new_lease.len;
+                }
+            }
+            if swapped > 0 {
+                BOTTOMS.fetch_add(1, Ordering::Release);
+            }
+        }
+        if swapped > 0 {
+            C[C_COMPACTED].fetch_add(swapped, Ordering::Relaxed);
+            C[C_COMPACTED_FROM].fetch_add(from_bytes, Ordering::Relaxed);
+            C[C_COMPACTED_TO].fetch_add(to_bytes, Ordering::Relaxed);
+        }
+        crate::host::retire((self.keep_resources, self.old_leases));
     }
 }
 
