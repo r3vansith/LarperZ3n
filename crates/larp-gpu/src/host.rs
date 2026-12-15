@@ -3465,23 +3465,6 @@ impl CardConstants {
     }
 }
 
-/// Order every shadow read, including fed and uploaded shadows. Only an
-/// all-zero fill has no source that could have been written by the GPU.
-fn order_card_copy<B>(
-    was_readable: bool,
-    copy_len: u64,
-    transition_dest: impl FnOnce() -> B,
-    order_source: impl FnOnce() -> B,
-    emit: impl FnOnce(&[B]),
-) {
-    match (was_readable, copy_len != 0) {
-        (true, true) => emit(&[transition_dest(), order_source()]),
-        (true, false) => emit(&[transition_dest()]),
-        (false, true) => emit(&[order_source()]),
-        (false, false) => {}
-    }
-}
-
 /// A shared 64 KiB zero-filled upload buffer used by `HostList::card_srv_padded`
 /// to zero-pad truncated promoted constant-offset root SRVs.
 fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
@@ -12006,23 +11989,12 @@ impl HostList {
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
         let buffer = buffer.clone();
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            order_card_copy(
-                was_readable,
-                len,
-                || transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                || uav_barrier_for(&shadow.buffer),
-                |barriers| self.list.ResourceBarrier(barriers),
-            );
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             c.readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -12067,26 +12039,17 @@ impl HostList {
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
         let buffer = buffer.clone();
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let src = (copy_len > 0).then_some(&shadow.buffer);
         // SAFETY: an open list; all buffer ranges verified above.
         unsafe {
-            order_card_copy(
-                was_readable,
-                copy_len,
-                || transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                || uav_barrier_for(&shadow.buffer),
-                |barriers| self.list.ResourceBarrier(barriers),
-            );
+            crate::barriers::card_copy_before(self, src, &buffer, was_readable);
             if copy_len > 0 {
                 self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, copy_len);
             }
             if let Some(zsrc) = zeros_src {
                 self.list.CopyBufferRegion(&buffer, at + copy_len, zsrc, 0, pad_len);
             }
-            self.list
-                .ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, src, &buffer);
             c.readable = true;
             if copy_len > 0 {
                 self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
