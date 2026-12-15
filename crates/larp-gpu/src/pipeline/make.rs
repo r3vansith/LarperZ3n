@@ -42,6 +42,11 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
+    /// Cached pointer to the `HostPipeline` inside `self.made`, published once
+    /// both `made` is `Some(HostPipeline)` and `asked` has been recorded. Keeps
+    /// [`ready`] to a single Acquire load without touching `OnceLock` or `asked`
+    /// (vodka-amd 3b43477cd).
+    fast_ready: std::sync::atomic::AtomicPtr<HostPipeline>,
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
@@ -78,6 +83,7 @@ impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
+            fast_ready: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -97,6 +103,7 @@ impl Pending {
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
+            fast_ready: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -526,7 +533,20 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
+#[inline(always)]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let ptr = p.fast_ready.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `fast_ready` is published only after `p.made` holds
+        // `Some(HostPipeline)` inside `p` (whose heap address is pinned
+        // by `Arc<Pending>`), so the reference is valid for the borrow of `p`.
+        return Some(unsafe { &*ptr });
+    }
+    ready_slow(p)
+}
+
+#[cold]
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -576,7 +596,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    if let Some(hp) = p.made.get()?.as_ref() {
+        p.fast_ready.store(std::ptr::from_ref(hp).cast_mut(), Ordering::Release);
+        return Some(hp);
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

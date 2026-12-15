@@ -1656,39 +1656,47 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
-        m.begin();
-        let address = super::placed_address(i, generation)?;
-        if !within(&m.heap, address, address + 1) {
-            return None;
-        }
-        let heap = heap()?;
-        if let Some(f) = m.fallback.get(&key)
-            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+    // Lock-free graphics-heap range check before locking thread-local `MINE` so
+    // placed textures, mip handles, and static buffers never take `MINE`'s mutex.
+    let framed = match super::placed_address(i, generation) {
+        Some(address)
+            if crate::regions::in_graphics_heap(address as usize, address.saturating_add(1) as usize) =>
         {
-            count(N::FallbackFound);
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+            with_mine(|m| {
+                m.begin();
+                if !within(&m.heap, address, address + 1) {
+                    return None;
+                }
+                let heap = heap()?;
+                if let Some(f) = m.fallback.get(&key)
+                    && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+                {
+                    count(N::FallbackFound);
+                    return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+                }
+                if !make {
+                    return Some(Got::Gone);
+                }
+                // Made again in another slot if a change met it (the old one stays
+                // its set's until the set goes).
+                let view = view_at(i, generation)?;
+                let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+                if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                    return None;
+                }
+                Some(match m.frame(heap, view, range) {
+                    Ok((framed, _)) => {
+                        count(N::FallbackMade);
+                        let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                        m.fallback.insert(key, framed);
+                        Got::Staged(taken)
+                    }
+                    Err(got) => got,
+                })
+            })
         }
-        if !make {
-            return Some(Got::Gone);
-        }
-        // Made again in another slot if a change met it (the old one stays
-        // its set's until the set goes).
-        let view = view_at(i, generation)?;
-        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-            return None;
-        }
-        Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
-                count(N::FallbackMade);
-                let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
-                m.fallback.insert(key, framed);
-                Got::Staged(taken)
-            }
-            Err(got) => got,
-        })
-    });
+        _ => None,
+    };
     if let Some(got) = framed {
         return got;
     }
@@ -1925,6 +1933,10 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         }
     };
     ways::add(way);
+    // Skip locking thread-local `MINE` for non-graphics-heap placed buffers.
+    if !crate::regions::in_graphics_heap(range.0 as usize, range.1 as usize) {
+        return [0; 5];
+    }
     let Some(heap) = heap() else { return [0; 5] };
     with_mine(|m| {
         m.begin();

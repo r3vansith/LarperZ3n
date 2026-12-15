@@ -318,7 +318,15 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[inline(always)]
 fn count(at: usize, n: u64) {
+    // `COUNTS` is read only by `line()` for `tracing::debug!`. Skipping the
+    // global `lock xadd` when debug logging is off avoids cross-core cache-line
+    // bouncing and serializing PCIe write-combining drains (vodka-amd 5b11709be).
+    #[cfg(not(test))]
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 

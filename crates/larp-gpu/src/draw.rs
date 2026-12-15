@@ -1875,7 +1875,9 @@ impl Bits {
 }
 
 /// Single dynamic slots a list takes at a time (`State::single`).
-const SINGLES_AT_ONCE: u32 = 16;
+/// 64 matches one full bitmap word in `HostHeap::dynamic_batch`, cutting
+/// heap-lock acquisitions 4x across the 6 recording threads.
+const SINGLES_AT_ONCE: u32 = 64;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -4261,14 +4263,12 @@ impl State {
         };
         let mut writes_buffers = false;
         for stage in &p.stages {
-            let t = stage.translated();
-            let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
             let _fed = crate::heapfeed::Binding::stage(stage.shader.stage, &stage.shader.hash);
             #[cfg(feature = "diagnostics")]
-            if plan.memory || plan.structures {
+            if stage.plan_memory || stage.plan_structures {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
@@ -4281,17 +4281,19 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if stage.plan_memory && !stage.plan_structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
-            STORES.set(t.stores);
+            let t = stage.translated();
+            let plan = &stage.plan;
+            STORES.set(stage.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
-            let list_view = if plan.lists {
+            let list_view = if stage.plan_lists {
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
@@ -4301,11 +4303,11 @@ impl State {
                     }
                 }
             } else {
-                #[cfg(feature = "diagnostics")]
-                if !plan.table_used.is_empty() {
+                if stage.has_table_used {
+                    #[cfg(feature = "diagnostics")]
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
+                    self.sampler_tables(list, &plan.table_used, compute);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -4320,15 +4322,15 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = t.stores;
+            let writes = stage.stores;
             writes_buffers |= writes;
             // Title memory by address: what the shader finds it by.
-            let memory = if plan.memory {
+            let memory = if stage.plan_memory {
                 let _prof_mem = crate::drawprof::span(crate::drawprof::Bucket::BindMemory);
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let writes = writes && t.stores_by_address;
+                let writes = writes && stage.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;

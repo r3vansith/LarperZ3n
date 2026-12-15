@@ -373,6 +373,14 @@ pub(crate) struct Stage {
     /// replacement (`Shader::unpromoted_translated`): its pipeline's stages
     /// passed the root signature's size with their promoted bindings.
     pub(crate) lean: bool,
+    /// Cached hot flags from `plan` and `translated` so `State::bind` avoids
+    /// chasing `Plan` or `Translated` just to test per-stage guards (vodka-amd c0e9938e3).
+    pub(crate) plan_lists: bool,
+    pub(crate) plan_memory: bool,
+    pub(crate) plan_structures: bool,
+    pub(crate) has_table_used: bool,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -432,29 +440,32 @@ pub(crate) struct Plan {
     pub(crate) tables: Vec<TablePlan>,
 }
 
-/// One table of a [`Plan`].
+/// One table of a [`Plan`]. Hot fields checked at the start of
+/// `State::stage_lists` (`slot`, `every_slot`, `indexed`, `halves`) are packed
+/// into Cache Line 0 (`0x00..0x3F`, vodka-amd c0e9938e3).
+#[repr(C)]
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
-    /// Its used-resource entries.
-    pub(crate) used: Vec<larp_shader::UsedResource>,
+    /// Every entry's dword is taken as a view's slot alone (`slot_views`).
+    pub(crate) every_slot: bool,
+    /// The views it picks by a root constant (`root_indexed_views`).
+    pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
+    /// The entries the shader moves halves through (`half_views`), in order,
+    /// each once; and their dwords as the shader gives them.
+    pub(crate) halves: Vec<u32>,
     /// The kind the stage names entry k as (its first used-resource entry
     /// there), for k up to the highest entry it names.
     pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
     pub(crate) named_bits: Vec<u64>,
-    /// The views it picks by a root constant (`root_indexed_views`).
-    pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
-    /// The entries the shader moves halves through (`half_views`), in order,
-    /// each once; and their dwords as the shader gives them.
-    pub(crate) halves: Vec<u32>,
-    pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
-    /// `every_slot`: every entry of the table. At the others a buffer
-    /// view's bytes may be named by their place.
+    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64).
+    /// At the others a buffer view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
-    pub(crate) every_slot: bool,
+    pub(crate) half_dwords: Vec<u32>,
+    /// Its used-resource entries.
+    pub(crate) used: Vec<larp_shader::UsedResource>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -728,6 +739,7 @@ impl HostPipeline {
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad, lean)?;
             let t = &translated.host;
+            let plan = Plan::of(translated);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: user_data[k],
@@ -746,7 +758,13 @@ impl HostPipeline {
                 heap_structures: !lean && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 lean,
-                plan: Plan::of(translated),
+                plan_lists: plan.lists,
+                plan_memory: plan.memory,
+                plan_structures: plan.structures,
+                has_table_used: !plan.table_used.is_empty(),
+                stores: translated.stores,
+                stores_by_address: translated.stores_by_address,
+                plan,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {

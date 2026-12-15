@@ -244,6 +244,23 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
 }
 
+/// Reserves `bytes` against the 80% local VRAM placement budget, returning
+/// `Some(reserved_bytes)` on success (0 when no budget figures are available).
+/// Pair with [`release_place`] if the subsequent allocation fails.
+pub(crate) fn reserve_place(bytes: u64) -> Option<u64> {
+    let Some(f) = figures() else { return Some(0) };
+    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes).then_some(bytes)
+}
+
+/// Refunds a placement reservation returned by [`reserve_place`] after a
+/// card-mapped allocation failed and fell back to host UPLOAD memory.
+pub(crate) fn release_place(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = PLACED_SINCE.fetch_update(Relaxed, Relaxed, |current| Some(current.saturating_sub(bytes)));
+}
+
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
     placed.fetch_update(Relaxed, Relaxed, |current| {
         let next = current.checked_add(bytes)?;

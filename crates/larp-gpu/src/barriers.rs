@@ -818,11 +818,38 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     for r in records {
-                        let g = Global { sync: r.sync, access: r.access };
+                        let mut g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
+                        }
+                        // D3D12 Enhanced Barriers: buffers have no layouts.
+                        // Pure Read->Read buffer barriers are no-ops, and pure Read->Write (WAR)
+                        // buffer barriers on Wine/RADV need only execution synchronization
+                        // ([NO_ACCESS, NO_ACCESS]) without flushing/invalidating L2
+                        // (vodka-amd 2eaed1ab1 / freaky-larp 9f0daa8).
+                        if g.known() && r.sync[0] != SYNC_NONE && r.sync[1] != SYNC_NONE {
+                            const BUFFER_WRITE_ACCESS: u32 =
+                                0x8 | ACCESS_UNORDERED_ACCESS | ACCESS_DEPTH_STENCIL_WRITE | 0x100 | 0x400 | 0x1000 | 0x8000;
+                            let before_ro = r.access[0] != ACCESS_COMMON
+                                && r.access[0] != ACCESS_NO_ACCESS
+                                && (r.access[0] & BUFFER_WRITE_ACCESS) == 0;
+                            let after_ro = r.access[1] != ACCESS_COMMON
+                                && r.access[1] != ACCESS_NO_ACCESS
+                                && (r.access[1] & BUFFER_WRITE_ACCESS) == 0;
+                            if before_ro && after_ro {
+                                read.dropped[1] += 1;
+                                continue;
+                            }
+                            if crate::host::on_wine()
+                                && before_ro
+                                && r.access[1] != ACCESS_COMMON
+                                && r.access[1] != ACCESS_NO_ACCESS
+                                && !g.orders_indirect()
+                            {
+                                g.access = [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS];
+                            }
                         }
                         read.take(g);
                     }
