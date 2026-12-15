@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod prefetch;
 mod stats;
 mod store;
 
@@ -310,6 +311,7 @@ struct File {
     id: Option<store::FileId>,
     /// The file's length, asked of the host once ([`File::len`]).
     len: std::sync::OnceLock<u64>,
+    mapping: prefetch::Mapping,
 }
 
 impl File {
@@ -322,6 +324,7 @@ impl File {
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
             len: std::sync::OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         }
     }
 
@@ -769,6 +772,8 @@ fn work(scheduler: &'static Scheduler) {
             prio,
         );
     }
+    let prefetch = !std::env::var("LARP_DSTORAGE_PREFETCH")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -777,7 +782,19 @@ fn work(scheduler: &'static Scheduler) {
             lanes.sleepers -= 1;
             continue;
         };
+        let next = if prefetch {
+            lanes
+                .lanes
+                .get(&job.lane)
+                .and_then(|l| l.reads.front())
+                .map(|r| r.1)
+        } else {
+            None
+        };
         drop(lanes);
+        if let Some(next) = next.as_ref() {
+            prefetch_next(&job.request, next);
+        }
         stats::started(job.queued);
         let mut result = or_failed("serving a read", || execute(&job.request, job.into.as_ref()));
         // Release source staging budget before synchronous mip landing so another
@@ -1088,6 +1105,35 @@ impl Request {
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
     }
+
+    fn file_source(&self) -> Option<*const Instance<File>> {
+        (self.options & MEMORY_SOURCE == 0 && !self.source.is_null())
+            .then_some(self.source.cast::<Instance<File>>())
+    }
+}
+
+fn prefetch_next(running: &Request, next: &Request) {
+    let Some(file) = running.file_source() else {
+        return;
+    };
+    // The next request can already have completed. Only our own file is pinned.
+    if next.file_source() != Some(file)
+        || next.destination.is_null()
+        || (next.options == 0 && next.source_size > next.destination_size)
+    {
+        return;
+    }
+    // SAFETY: `running` holds the file reference while this worker executes it.
+    let entry = &unsafe { &*file }.state;
+    let Ok(size) = entry.len() else {
+        return;
+    };
+    if store::wanted(next, entry.id.as_ref()).is_some() {
+        return;
+    }
+    entry
+        .mapping
+        .hint(&entry.file, size, next.offset, next.source_size);
 }
 
 /// Whether a read the layer serves, enqueued and not finished or dropped,
@@ -1338,24 +1384,41 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+    if let (Some(wanted), Some(loc)) = (&wanted, found) {
+        // (`LARP_DSTORAGE_HIT_DIRECT`) Only transient `Destination::Buffer(_)`
+        // targets read straight in without an intermediate staging copy.
+        if store::direct()
+            && !store::check()
+            && loc.decoded_len() <= size
+            && matches!(into, Some(Destination::Buffer(_)))
+        {
+            let read = stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| {
+                    wanted.fetch_into(loc, out).ok_or(INVALID_DATA)
+                })
+            });
+            if read.is_ok() {
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || wanted.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = vec![0; size];
+                let n = unpacked_source(request, bc)
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                    .ok();
+                wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Stored);
         }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
@@ -1682,6 +1745,7 @@ mod queue_tests {
             no_readers: AtomicBool::new(false),
             id: None,
             len: std::sync::OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -1763,6 +1827,7 @@ mod queue_tests {
             no_readers: AtomicBool::new(false),
             id: None,
             len: std::sync::OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
