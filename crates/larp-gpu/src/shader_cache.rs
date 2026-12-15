@@ -99,6 +99,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::pixel_wave_skip_enabled()),
             u8::from(larp_shader::emit::promote_bindings_enabled()),
             u8::from(larp_shader::emit::root_budget_guard()),
+            u8::from(larp_shader::emit::amd_plain_branches_enabled()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

@@ -87,15 +87,24 @@ pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
     }
 }
 
-/// Master kill switch for promoted direct root-signature bindings
-/// (`LARP_PROMOTE_BINDINGS`, default ON; `0`/`off`/`false` disables all
+/// Master switch for promoted direct root-signature bindings
+/// (`LARP_PROMOTE_BINDINGS`, default OFF; `1`/`on`/`true` enables
 /// promoted CBVs, SRVs, table SRVs, samplers, table UAVs, and packed shifts).
+/// Kept opt-in because AMD RDNA 4 (`gfx1200`) regresses ~10 fps and can hit
+/// `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) under promoted root bindings.
 pub fn promote_bindings_enabled() -> bool {
     if PROMOTE_CBVS_DISABLED.with(|c| c.get()) {
         return false;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_BINDINGS").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
@@ -2666,6 +2675,28 @@ pub(super) fn heap_first_lane_for(
         Some("1") => true,
         Some("0") => false,
         _ => is_amd && !on_wine,
+    }
+}
+
+/// Fold conditional branches on negated bits (`xor cond, true`) into branches
+/// on the plain condition with swapped targets (`LARP_AMD_PLAIN_BRANCHES`,
+/// default ON on AMD GPUs; `0`/`off`/`false` disables). Ported from ravana
+/// `e1be855ad`: works around an AMD shader compiler miscompilation that could
+/// take the wrong branch in shadow classifiers and lose direct sunlight, while
+/// shrinking DXIL across ~4.4k shaders.
+pub fn amd_plain_branches_enabled() -> bool {
+    match std::env::var("LARP_AMD_PLAIN_BRANCHES")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(s) if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => {
+            false
+        }
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+            true
+        }
+        _ => host_is_amd(),
     }
 }
 
@@ -11370,7 +11401,6 @@ impl<'a> Lower<'a> {
     /// ray-tracing structures, a graphics stage's `USER_ZERO`, and what a
     /// stage that passed its cap must give back ([`ABI_SHRINK`]).
     fn abi_fixed_dwords(&self) -> u32 {
-        let stage = self.x.native.stage;
         let first = self.user_first();
         let ud_raw = self
             .x

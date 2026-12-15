@@ -119,6 +119,7 @@ pub const VALUES: u32 = 2048;
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | VALUES;
 /// The passes enabled by default (everything except opt-in [`HOIST`], [`LICM`], [`GUARDED`] and [`VALUES`]).
+#[allow(dead_code)]
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
 /// Every recognized pass bit, including opt-in [`HOIST`], [`LICM`], [`GUARDED`] and [`VALUES`].
 pub const ALL: u32 = MODULE | FIRST;
@@ -770,6 +771,7 @@ fn may_end_lane(f: &Func) -> bool {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[allow(dead_code)]
     pub(crate) fn optimise(&mut self, passes: u32) {
         self.optimise_placing_with(passes, VALUES_MIN_MERGED, &OptContext::default());
     }
@@ -781,6 +783,7 @@ impl Module {
 
     /// [`Self::optimise`], with the least number of instructions [`VALUES`]
     /// must merge to be kept ([`VALUES_MIN_MERGED`] outside tests).
+    #[allow(dead_code)]
     fn optimise_placing(&mut self, passes: u32, least_merged: usize) {
         self.optimise_placing_with(passes, least_merged, &OptContext::default());
     }

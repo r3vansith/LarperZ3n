@@ -240,7 +240,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -1941,6 +1941,7 @@ impl Module {
     /// Exact: a return takes no value here. Nothing when fewer than two
     /// blocks return. A module has one function with a body (`main`), whose
     /// blocks are all of `blocks`; every other function is a declaration.
+    #[allow(dead_code)]
     pub fn single_return(&mut self) {
         debug_assert!(
             self.funcs.iter().filter(|f| f.body).count() <= 1,
@@ -1965,6 +1966,7 @@ impl Module {
     /// ([`Self::single_return`], with `single_return`). In that order: the
     /// first acts only while two or more blocks return, which the second
     /// ends. Returns the discard calls moved.
+    #[allow(dead_code)]
     pub fn join_exits(&mut self, defer_discards: bool, single_return: bool) -> usize {
         let moved = if defer_discards {
             self.unify_pixel_discards()
@@ -1975,6 +1977,40 @@ impl Module {
             self.single_return();
         }
         moved
+    }
+
+    /// Makes each conditional branch on a negated bit (`xor cond, true`) branch
+    /// directly on `cond` with its targets swapped, unwrapping any chain of
+    /// negations (ported from ravana `e1be855ad`, `LARP_AMD_PLAIN_BRANCHES`).
+    pub(crate) fn branch_on_plain_bits(&mut self) {
+        for at in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut cond, mut taken, mut other)) = self.blocks[at].term else {
+                continue;
+            };
+            if taken == other {
+                continue;
+            }
+            while let Some(inner) = self.negated_bit(cond) {
+                cond = inner;
+                std::mem::swap(&mut taken, &mut other);
+            }
+            self.blocks[at].term = Some(Term::CondBr(cond, taken, other));
+        }
+    }
+
+    /// The bit `value` negates when it is `xor x, true` (stored as `i1 -1`).
+    fn negated_bit(&self, value: V) -> Option<V> {
+        let V::Inst(at) = value else {
+            return None;
+        };
+        let Op::Bin(Bin::Xor, first, second) = self.insts.get(at as usize)?.op else {
+            return None;
+        };
+        match (self.int_value(first), self.int_value(second)) {
+            (_, Some(-1)) => Some(first),
+            (Some(-1), _) => Some(second),
+            _ => None,
+        }
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -3478,4 +3514,55 @@ impl Module {
 fn write_into(out: &mut String, args: std::fmt::Arguments) {
     use std::fmt::Write;
     let _ = out.write_fmt(args);
+}
+
+#[cfg(test)]
+mod plain_branch_tests {
+    use super::*;
+
+    fn negated(negations: usize) -> (Module, V, [usize; 2]) {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let taken = m.new_block();
+        let other = m.new_block();
+        let i32_ty = m.int(32);
+        let input = m.undef(i32_ty);
+        let two = m.i32(2);
+        let compare = m.cmp(entry, pred::EQ, input, two);
+        let set = m.bool(true);
+        let mut cond = compare;
+        for _ in 0..negations {
+            cond = m.bin(entry, Bin::Xor, cond, set);
+        }
+        m.terminate(entry, Term::CondBr(cond, taken, other));
+        m.terminate(taken, Term::Ret);
+        m.terminate(other, Term::Ret);
+        (m, compare, [taken, other])
+    }
+
+    #[test]
+    fn negated_bits_branch_plainly() {
+        for (negations, swapped) in [(0, false), (1, true), (2, false)] {
+            let (mut m, compare, [taken, other]) = negated(negations);
+            m.branch_on_plain_bits();
+            let wanted = if swapped {
+                Term::CondBr(compare, other, taken)
+            } else {
+                Term::CondBr(compare, taken, other)
+            };
+            assert_eq!(m.blocks[0].term, Some(wanted), "{negations} negations");
+        }
+    }
+
+    #[test]
+    fn a_branch_to_one_block_stays() {
+        let (mut m, _, [taken, _]) = negated(1);
+        let cond = match m.blocks[0].term {
+            Some(Term::CondBr(c, ..)) => c,
+            other => panic!("{other:?}"),
+        };
+        m.blocks[0].term = Some(Term::CondBr(cond, taken, taken));
+        m.branch_on_plain_bits();
+        assert_eq!(m.blocks[0].term, Some(Term::CondBr(cond, taken, taken)));
+    }
 }

@@ -128,11 +128,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna4,
-    host_native_f16_override, host_uses_native_f16, host_uses_wave32, mesh_wave32_enabled,
-    parse_host_native_f16_env, promote_bindings_enabled, resolve_host_native_f16,
-    root_budget_guard, set_host_amd, set_host_can_wave64, set_host_max_wave, set_host_rdna,
-    set_host_rdna4, set_host_uses_native_f16, with_promote_cbvs_disabled,
+    amd_plain_branches_enabled, bvh_fences_enabled, heap_first_lane_enabled, host_float_bits,
+    host_is_amd, host_is_rdna4, host_native_f16_override, host_uses_native_f16, host_uses_wave32,
+    mesh_wave32_enabled, parse_host_native_f16_env, promote_bindings_enabled,
+    resolve_host_native_f16, root_budget_guard, set_host_amd, set_host_can_wave64,
+    set_host_max_wave, set_host_rdna, set_host_rdna4, set_host_uses_native_f16,
+    with_promote_cbvs_disabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
