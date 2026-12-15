@@ -2804,7 +2804,13 @@ fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64
 /// `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated by commas, which
 /// replace the list (`default` among them adds the default list).
 pub fn native_wave64_programs() -> Vec<u64> {
-    const AMD: &[u64] = &[0x0a5e_cfee_6b79_e13b];
+    const AMD: &[u64] = &[
+        0x0a5e_cfee_6b79_e13b, // CS_GenerateShadowMasks_HairOnly
+        0x240c_b516_c1af_0bc3, // CS_ShadowRenderTiledMiscHair
+        0x1d44_a723_bdeb_bf27, // CS_ShadowRenderTiledMiscHairAlpha
+        0xb4b0_4272_3270_7598, // CS_ShadowRenderTiledMiscHairPPPC
+        0xabd7_a221_0689_8c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    ];
     let host = if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) { AMD.to_vec() } else { Vec::new() };
     let value = std::env::var("LARP_NATIVE_WAVE64").unwrap_or_default();
     parse_heap_nonuniform(&value, host, AMD)
