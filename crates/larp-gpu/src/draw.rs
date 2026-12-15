@@ -6813,7 +6813,14 @@ impl State {
         if let Some(first) = self.bundle_slots.run(heap_key, n) {
             return Some(first);
         }
-        let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
+        if self.bundle_slots.heap == heap_key && !self.bundle_slots.remaining.is_empty() {
+            if self.singles.0 != heap_key {
+                self.singles = (heap_key, Vec::new());
+            }
+            self.singles.1.extend(self.bundle_slots.remaining.clone().rev());
+        }
+        let preferred = if n >= 32 { n } else { BUNDLE_SLOTS_AT_ONCE };
+        let (first, taken) = host.dynamic_batch(n, preferred)?;
         self.dynamic.push((heap_key, first, taken));
         self.bundle_slots = SingleSlots { heap: heap_key, remaining: first + n..first + taken };
         Some(first)

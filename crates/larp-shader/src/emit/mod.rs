@@ -131,7 +131,7 @@ pub use lower::{
     bvh_fences_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna4,
     host_native_f16_override, host_uses_native_f16, host_uses_wave32, mesh_wave32_enabled,
     parse_host_native_f16_env, promote_bindings_enabled, resolve_host_native_f16,
-    root_budget_guard, set_host_amd, set_host_max_wave, set_host_rdna4,
+    root_budget_guard, set_host_amd, set_host_can_wave64, set_host_max_wave, set_host_rdna4,
     set_host_uses_native_f16, with_promote_cbvs_disabled,
 };
 pub use rect::rect_list_gs;
@@ -2071,7 +2071,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 /// either result under the ordinary shader/PSO identity.
 pub fn translate_reticle_b(container: &[u8]) -> Result<(HostShader, Vec<u8>), ShaderError> {
     let refuse = |what| ShaderError::Unsupported { offset: 0, what };
-    if !host_is_amd() || !lower::host_runs_wave64() || host_uses_wave32() {
+    if !host_is_amd() || !(lower::host_runs_wave64() || lower::host_can_wave64()) {
         return Err(refuse("B producer requires verified AMD Wave64"));
     }
     if container.len() != 9608
@@ -2130,8 +2130,10 @@ pub fn translate_reticle_b(container: &[u8]) -> Result<(HostShader, Vec<u8>), Sh
         let _rules = by_hash::enter(by_hash::rules(&c));
         let _hash = by_hash::enter_hash(by_hash::hash(&c));
         let _lowering = by_hash::enter_lowering(by_hash::lowering(&c));
-        let (mut host, wave) = with_promote_cbvs_disabled(|| {
-            ir::with_gone(false, || emit_for_binding(&c, &n, &p, &st, &i, &res, true))
+        let (mut host, wave) = lower::with_forced_wave64(|| {
+            with_promote_cbvs_disabled(|| {
+                ir::with_gone(false, || emit_for_binding(&c, &n, &p, &st, &i, &res, true))
+            })
         })?;
         let mut srvs = host.root_srvs.clone();
         srvs.sort_unstable();

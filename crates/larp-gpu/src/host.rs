@@ -2218,6 +2218,7 @@ fn create() -> windows::core::Result<Host> {
                 effective = effective_wave,
                 "host device: wave lanes"
             );
+            larp_shader::emit::set_host_can_wave64(o1.WaveLaneCountMax >= 64);
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
         // Switch off D3D12 background shader recompilation threads (`LARP_D3D12_BACKGROUND=1` leaves them on).

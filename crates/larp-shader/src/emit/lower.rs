@@ -2667,6 +2667,18 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_CAN_WAVE64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host adapter supports native 64-lane waves (`WaveLaneCountMax >= 64`),
+/// even when `LARP_HOST_MAX_WAVE=32` selects Wave32 for general translation.
+pub fn set_host_can_wave64(yes: bool) {
+    HOST_CAN_WAVE64.store(yes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn host_can_wave64() -> bool {
+    HOST_CAN_WAVE64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
