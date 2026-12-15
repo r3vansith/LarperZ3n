@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod prefetch;
 mod stats;
 mod store;
 
@@ -310,6 +311,7 @@ struct File {
     id: Option<store::FileId>,
     /// The file's length, asked of the host once ([`File::len`]).
     len: std::sync::OnceLock<u64>,
+    mapping: prefetch::Mapping,
 }
 
 impl File {
@@ -322,6 +324,7 @@ impl File {
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
             len: std::sync::OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         }
     }
 
@@ -516,6 +519,9 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Updated under the lane lock on either side of Condvar::wait.
+    sleepers: usize,
+    completion_waiters: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -632,6 +638,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
+                    sleepers: 0,
+                    completion_waiters: 0,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
@@ -669,6 +677,30 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publishes newly available reads under the lane lock and wakes only as
+    /// many sleeping workers as there are new reads (avoiding thundering herd).
+    fn publish(&self, lanes: &mut Lanes, id: u64) {
+        let reads = lanes.submit(id);
+        let wake = reads.min(lanes.sleepers);
+        if wake == 0 {
+            return;
+        }
+        if wake == lanes.sleepers {
+            self.work.notify_all();
+        } else {
+            for _ in 0..wake {
+                self.work.notify_one();
+            }
+        }
+    }
+
+    fn wait_completion<'a>(&self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.completion_waiters += 1;
+        let mut lanes = self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.completion_waiters -= 1;
+        lanes
     }
 }
 
@@ -740,13 +772,29 @@ fn work(scheduler: &'static Scheduler) {
             prio,
         );
     }
+    let prefetch = !std::env::var("LARP_DSTORAGE_PREFETCH")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            lanes.sleepers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.sleepers -= 1;
             continue;
         };
+        let next = if prefetch {
+            lanes
+                .lanes
+                .get(&job.lane)
+                .and_then(|l| l.reads.front())
+                .map(|r| r.1)
+        } else {
+            None
+        };
         drop(lanes);
+        if let Some(next) = next.as_ref() {
+            prefetch_next(&job.request, next);
+        }
         stats::started(job.queued);
         let mut result = or_failed("serving a read", || execute(&job.request, job.into.as_ref()));
         // Release source staging budget before synchronous mip landing so another
@@ -779,7 +827,9 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.completion_waiters != 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -895,10 +945,10 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns the number of newly added reads.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -910,13 +960,14 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        let before = lane.reads.len();
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -928,7 +979,9 @@ impl Lanes {
             }
         }
         lane.flush();
+        let added = lane.reads.len() - before;
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        added
     }
 }
 
@@ -1013,10 +1066,7 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_completion(lanes);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -1055,6 +1105,35 @@ impl Request {
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
     }
+
+    fn file_source(&self) -> Option<*const Instance<File>> {
+        (self.options & MEMORY_SOURCE == 0 && !self.source.is_null())
+            .then_some(self.source.cast::<Instance<File>>())
+    }
+}
+
+fn prefetch_next(running: &Request, next: &Request) {
+    let Some(file) = running.file_source() else {
+        return;
+    };
+    // The next request can already have completed. Only our own file is pinned.
+    if next.file_source() != Some(file)
+        || next.destination.is_null()
+        || (next.options == 0 && next.source_size > next.destination_size)
+    {
+        return;
+    }
+    // SAFETY: `running` holds the file reference while this worker executes it.
+    let entry = &unsafe { &*file }.state;
+    let Ok(size) = entry.len() else {
+        return;
+    };
+    if store::wanted(next, entry.id.as_ref()).is_some() {
+        return;
+    }
+    entry
+        .mapping
+        .hint(&entry.file, size, next.offset, next.source_size);
 }
 
 /// Whether a read the layer serves, enqueued and not finished or dropped,
@@ -1193,14 +1272,10 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            scheduler.publish(&mut lanes, id);
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_completion(lanes);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1220,8 +1295,7 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    scheduler.publish(&mut lanes, id);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1310,24 +1384,41 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+    if let (Some(wanted), Some(loc)) = (&wanted, found) {
+        // (`LARP_DSTORAGE_HIT_DIRECT`) Only transient `Destination::Buffer(_)`
+        // targets read straight in without an intermediate staging copy.
+        if store::direct()
+            && !store::check()
+            && loc.decoded_len() <= size
+            && matches!(into, Some(Destination::Buffer(_)))
+        {
+            let read = stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| {
+                    wanted.fetch_into(loc, out).ok_or(INVALID_DATA)
+                })
+            });
+            if read.is_ok() {
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || wanted.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = vec![0; size];
+                let n = unpacked_source(request, bc)
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                    .ok();
+                wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Stored);
         }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
@@ -1654,6 +1745,7 @@ mod queue_tests {
             no_readers: AtomicBool::new(false),
             id: None,
             len: std::sync::OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -1735,6 +1827,7 @@ mod queue_tests {
             no_readers: AtomicBool::new(false),
             id: None,
             len: std::sync::OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
@@ -1830,6 +1923,8 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
+            sleepers: 0,
+            completion_waiters: 0,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,

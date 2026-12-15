@@ -150,3 +150,34 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
 | `LARP_WINDOW_CULL_ORDER` | `0`, `off` to disable (read once at start) | `1` (on) | Emits a global D3D12 Enhanced Barrier (`SYNC_COMPUTE_SHADING` → `SYNC_ALL`, `ACCESS_UNORDERED_ACCESS` → `ACCESS_COMMON`) after each direct or indirect dispatch of `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`) so its lit-window list and counts are visible to later passes on the queue. Fixes night-time flickering and tint swaps on interior-mapped building windows on AMD RDNA 4 (`larpcity/larp #5243` / `#3622`, `iceboerg00/larp-amd #1127`) with no shader cache rebuild. |
+
+
+---
+
+## 3. LarperZ3n RDNA 4 & Zen 3 Extensions (`LARP_*`)
+
+Variables added or tuned specifically in **LarperZ3n** (Windows 11, AMD RDNA 4 / `gfx1200`, 6-core Zen 3). Set these in `bin\launch-larperzen.ps1` or your shell:
+
+| Variable | Values | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `LARP_RDNA_FLOAT` | bitmask (`0x0`..`0xf`) | `0xf` (on RDNA hosts) | Enables native RDNA float lowering (`v_fract_f32`, `v_mul_legacy_f32`, `max_min`, `med3`). |
+| `LARP_PROMOTE_BINDINGS` | `0`, `1` | `0` (opt-in) | Promotes frequent CBV/SRV bindings to root descriptors (`VSH5`). **Default OFF** since `v0.4.0` (`1` causes 4× copies, `-10 fps`, and `0x887A0006` on AMD RDNA 4). |
+| `LARP_AMD_PLAIN_BRANCHES` | `0`, `1` | `1` on AMD | Folds conditional branches on negated bits (`xor cond, true`) into plain branches with swapped targets (`ravana e1be855ad`). Fixes AMD direct-sunlight shadow miscompilation and shrinks DXIL. Part of the shader cache key. |
+| `LARP_RESOLVE_UPLOADS` | `0`, `1` | `1` | Enables the $O(n \log n)$ `heapfeed/plan.rs` overlap resolver (`jaxe`) for per-frame buffer uploads. |
+| `LARP_RT_STATIC_COMPACT` | `0`, `1` | `1` | Compacts static ray-tracing BLAS asynchronously (`vodka-amd`) to trim VRAM footprint. |
+| `LARP_FILE_BUFFERED` | `0`, `1` | `1` | Drops `FILE_FLAG_NO_BUFFERING` / `RANDOM_ACCESS` on non-overlapped read-only opens (`darner`) so Windows file cache accelerates asset streaming. |
+| `LARP_DSTORAGE_PREFETCH` | `0`, `1` | `1` | Prefetches sequential DirectStorage reads via `PrefetchVirtualMemory` (`vodka-amd`). |
+| `LARP_DSTORAGE_HIT_DIRECT` | `0`, `1` | `1` | Reads cached BCPack buffer hits directly into destination mip buffers with in-place CRC check (`vodka-amd`), avoiding intermediate staging copies. |
+| `LARP_BUFOBJ_WRITE_EARLY` | `0`, `1` | `1` | Flushes title buffer-object writes early (`gimzzy`) to avoid stale reads on rapid streaming transitions. |
+| `LARP_OPT_RECORD_PRIORITY` | `0`, `1` | `1` | Boosts command-recording worker threads inside a `Normal` process priority class without starving Windows/audio. |
+| `LARP_STORAGE_PRIORITY` | `normal`, `below_normal` | `normal` | Sets Windows thread priority for DirectStorage decompression workers (`below_normal` smooths 1% lows on saturated CPUs; `normal` minimizes texture pop-in). |
+| `LARP_SUBRENDER_WORKERS` | `<int>` | `6` (launcher) | Number of subrender recording workers (6 workers + LPT is tuned for 6C/12T Zen 3 SMT). |
+| `LARP_SUBRENDER_LPT` | `0`, `1` | `1` (launcher) | Longest-Processing-Time scheduling for subrender work items. |
+| `LARP_UPLOAD_POOL` | `0`, `1` | `1` | Enables pooled upload buffers to cut per-frame allocation overhead. |
+| `LARP_UPLOAD_ON_DIRECT` | `0`, `1` | `0` | Routes uploads onto the DIRECT queue. **Keep `0` on AMD RDNA 4** (`0x887A0006`). |
+| `LARP_SYNC_AFTER_GUARD` | `0`, `1` | `1` (when Loom active) | Guards intra-queue compute barrier narrowing (`barriers/loom.rs`). |
+| `LARP_ANISO_16` | `0`, `1` | `1` (launcher) | Forces 16× anisotropic filtering on anisotropic samplers (~0 FPS cost on RDNA 4). |
+| `LARP_KILLS_GO_ON` | `0`, `all` | `all` (launcher) | Keeps quad partners active past `kill` on AMD to prevent stepped foliage outlines. |
+| `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `1` (launcher) | Enables the breakable-glass prepass shader on RDNA 4 (`cad3ecfdcdcf2a7d`). |
+| `LARP_NATIVE_WAVE64` | shader list / auto | auto (includes 4 hair shadow shaders) | Runs specific shaders in native Wave64 on Wave32-default RDNA hosts to fix blocky hair/fur shadows. |
+| `LARP_SHADER_D2` / `LARP_VODKA_PASSES` / `LARP_WAVE_FAST_SKIP` | `0`, `1` | `1` | Controls D2 lifting, AMD-safe DXIL passes, and `WaveActiveAnyTrue` cone-gating (`opt/guarded.rs`). |

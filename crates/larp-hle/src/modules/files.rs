@@ -248,10 +248,89 @@ fn widen(mode: *const c_char) -> Vec<u16> {
     bytes.iter().map(|&b| u16::from(b)).chain([0]).collect()
 }
 
+/// A NUL-terminated wide path as text, for the log.
+fn shown(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated wide path (the host path, or the title's).
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
+}
+
 type Handle = *mut c_void;
 type File = *mut c_void;
 
 // kernel32 and its file API sets.
+
+/// `LARP_FILE_BUFFERED` (on by default, `=0` off; darner 2b6069155): a read-only,
+/// non-overlapped open of a title file drops `FILE_FLAG_NO_BUFFERING` and
+/// `FILE_FLAG_RANDOM_ACCESS`, so the Windows file cache and read-ahead serve it.
+/// Opens that may write and overlapped opens keep their flags.
+mod title_io {
+    use std::sync::Mutex;
+
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    /// GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x0000_0002 | 0x0000_0004;
+
+    fn buffered() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("LARP_FILE_BUFFERED").is_none_or(|v| v != "0");
+            tracing::info!(
+                on,
+                "title files: read-only opens go through the host's file cache (LARP_FILE_BUFFERED)"
+            );
+            on
+        })
+    }
+
+    /// The flags an open goes to the host with when `on`.
+    pub(super) fn sent(access: u32, flags: u32, on: bool) -> u32 {
+        if on && access & WRITES == 0 && flags & OVERLAPPED == 0 {
+            flags & !(NO_BUFFERING | RANDOM_ACCESS)
+        } else {
+            flags
+        }
+    }
+
+    /// The flags an open goes to the host with; logs the first open of each flag kind.
+    pub(super) fn flags(path: &str, access: u32, flags: u32) -> u32 {
+        let out = sent(access, flags, buffered());
+        let read_only = access & WRITES == 0;
+        static KINDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = (flags & 0xFFFF_0000, read_only);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+            tracing::info!(
+                flags = format_args!("{flags:#010x}"),
+                sent = format_args!("{out:#010x}"),
+                access = format_args!("{access:#010x}"),
+                path,
+                "title file opened, the first with these flags"
+            );
+        }
+        out
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_only_opens_lose_no_buffering_and_random_access() {
+        const READ: u32 = 0x8000_0000;
+        assert_eq!(sent(READ, NO_BUFFERING, true), 0);
+        assert_eq!(sent(READ, NO_BUFFERING | RANDOM_ACCESS | 0x80, true), 0x80);
+        assert_eq!(sent(READ, NO_BUFFERING, false), NO_BUFFERING);
+        assert_eq!(sent(READ, OVERLAPPED | NO_BUFFERING, true), OVERLAPPED | NO_BUFFERING);
+        assert_eq!(sent(READ | 0x4000_0000, NO_BUFFERING, true), NO_BUFFERING);
+        assert_eq!(sent(0x0000_0002, NO_BUFFERING, true), NO_BUFFERING);
+    }
+}
 
 pub extern "system" fn CreateFileW(
     path: *const u16,
@@ -263,6 +342,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = title_io::flags(&shown(p.ptr()), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -285,6 +365,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            let flags = title_io::flags(&shown(p.as_ptr()), access, flags);
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -296,6 +377,13 @@ pub extern "system" fn CreateFileA(
             )
         }
         None => {
+            let name = if path.is_null() {
+                String::new()
+            } else {
+                // SAFETY: the title passes a NUL-terminated path, or none.
+                unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned()
+            };
+            let flags = title_io::flags(&name, access, flags);
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
@@ -318,6 +406,24 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    // CREATEFILE2_EXTENDED_PARAMETERS: dwSize, dwFileAttributes, dwFileFlags,
+    // dwSecurityQosFlags, then two pointers (32 bytes on x64).
+    let mut copy = [0u8; 32];
+    let mut params = params;
+    if !params.is_null() {
+        // SAFETY: the title's parameter block; its size is its first word.
+        let size = unsafe { *(params as *const u32) } as usize;
+        if (12..=copy.len()).contains(&size) {
+            // SAFETY: as above, `size` bytes of it.
+            unsafe { std::ptr::copy_nonoverlapping(params as *const u8, copy.as_mut_ptr(), size) };
+            let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
+            let sent = title_io::flags(&shown(p.ptr()), access, flags);
+            if sent != flags {
+                copy[8..12].copy_from_slice(&sent.to_le_bytes());
+                params = copy.as_ptr() as *const c_void;
+            }
+        }
+    }
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,

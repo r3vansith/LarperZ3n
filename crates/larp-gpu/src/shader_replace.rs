@@ -293,9 +293,35 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// Replacement shaders that have been retired because the translator now
+/// handles them directly (or because the old HLSL caused hangs/artifacts).
+/// Skipped by name so stale files left in `bin\shader-replace` after an
+/// in-place update are never loaded.
+const RETIRED: &[&str] = &[
+    // larp-amd issues 1131, 1120, 1150: ray-walking programs whose host ray
+    // queries the translator makes itself; old HLSL caused RX 7000/9000 hangs
+    // at 3592426e3e9142d8 and b58eb3ca6ee46427.
+    "0873f80dd84a3c5c.compute",
+    "32ed072b9f845048.compute",
+    "3592426e3e9142d8.compute",
+    "36f04a4ed0ad1d9b.compute",
+    "b58eb3ca6ee46427.compute",
+    "f22a76fcb967ee59.compute",
+    "f607780aa8e502d0.compute",
+];
+
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|stem| {
+        name.strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let mut skipped_retired = 0u64;
     // Profiles can keep the translated game shaders for replacements that
     // are incompatible with their host descriptor layout.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
@@ -305,6 +331,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.retain(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if retired(name) {
+            if name.ends_with(".dxil") {
+                skipped_retired += 1;
+                tracing::info!(file = name, "shader replacement skipped: retired (using translator output)");
+            }
+            return false;
+        }
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
     });
     paths.sort();
@@ -382,6 +415,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
+        skipped_retired,
         "shader replacements: folder read"
     );
     Ok(files)
@@ -1179,6 +1213,15 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true, COMPACT_O3), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn retired_ray_walking_replacements_are_skipped() {
+        assert!(super::retired("3592426e3e9142d8.compute.dxil"));
+        assert!(super::retired("b58eb3ca6ee46427.compute.views"));
+        assert!(super::retired("0873f80dd84a3c5c.compute.dxil"));
+        assert!(!super::retired("3592426e3e9142d8.pixel.dxil"));
+        assert!(!super::retired("191ecaed66eea3b1.compute.dxil"));
     }
 
 }

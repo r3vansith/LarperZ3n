@@ -7647,6 +7647,46 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
+    /// Ahead of submission `number`'s lists: asynchronous compaction of static
+    /// prebuilt ray-tracing BLASes (`crate::rt::plan_static_compactions`) into
+    /// smaller slab leases on the graphics queue.
+    fn rt_compact(&self, number: u64) {
+        let Some(batch) = crate::rt::plan_static_compactions() else { return };
+        let _zone = larp_tracy::zone!("rt: static blas compaction");
+        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        let Some((lease, list)) = self.small_list() else {
+            return;
+        };
+        crate::cardzones::layer(&list, true, "layer: rt static blas compaction");
+        // SAFETY: `list` is open (its last submission finished); source & dest
+        // slab buffers stay live until `number` finishes.
+        let recorded = unsafe { batch.record(&list) };
+        crate::cardzones::layer_close(&list);
+        if !recorded {
+            let _ = unsafe { list.Close() };
+            keep_small(number, (lease, list), Vec::new());
+            return;
+        }
+        // SAFETY: open list of ours.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                list.Close()?;
+                let cl: ID3D12CommandList = list.cast()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cl)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            tracing::warn!(error = %e, "rt static blas compaction list could not be sent");
+            keep_small(number, (lease, list), Vec::new());
+            return;
+        }
+        batch.commit_and_retire();
+        self.sends_made.store(true, Ordering::Relaxed);
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+    }
+
     fn small_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
@@ -10652,6 +10692,9 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Async static world BLAS compaction (`crate::rt`): shrinks prebuilt
+        // slab BLASes by ~50% on the graphics queue ahead of this submission.
+        self.rt_compact(this_submission);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);

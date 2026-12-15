@@ -279,6 +279,12 @@ impl ConvolutionState {
             (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
             (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
         ] {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: runtime AVX2 + FMA feature check succeeded and all slices are multiples of HALF_BINS.
+                unsafe { accumulate_partitions_avx2_fma(acc_re, acc_im, rr, ri, ir, ii); }
+                continue;
+            }
             for (((xr, xi), ir_p), ii_p) in rr
                 .chunks_exact(HALF_BINS)
                 .rev()
@@ -286,12 +292,6 @@ impl ConvolutionState {
                 .zip(ir.chunks_exact(HALF_BINS))
                 .zip(ii.chunks_exact(HALF_BINS))
             {
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    // SAFETY: runtime AVX2 + FMA feature check succeeded and all slices have length HALF_BINS.
-                    unsafe { cmac_accumulate_avx2(acc_re, acc_im, xr, xi, ir_p, ii_p); }
-                    continue;
-                }
                 cmac_accumulate_scalar(acc_re, acc_im, xr, xi, ir_p, ii_p);
             }
         }
@@ -788,6 +788,101 @@ mod tests {
 
 /// Scalar complex multiply-accumulate: `acc += x * h` over `HALF_BINS`.
 #[inline]
+/// AVX2+FMA 4-partition batched complex MAC over split real/imag buffers
+/// (vodka-amd 0244875aa). Keeps each 8-bin accumulator pair in YMM registers
+/// across 4 partitions to cut L1 accumulator load/store traffic 4x.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_partitions_avx2_fma(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    rr: &[f32],
+    ri: &[f32],
+    ir: &[f32],
+    ii: &[f32],
+) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
+    const _: () = assert!(HALF_BINS % 16 == 0);
+    let parts = rr.len() / HALF_BINS;
+    if parts == 0 {
+        return;
+    }
+    let total = parts * HALF_BINS;
+    assert!(
+        acc_re.len() == HALF_BINS
+            && acc_im.len() == HALF_BINS
+            && rr.len() >= total
+            && ri.len() >= total
+            && ir.len() >= total
+            && ii.len() >= total
+    );
+    let acc_re_p = acc_re.as_mut_ptr();
+    let acc_im_p = acc_im.as_mut_ptr();
+    let rr_p = rr.as_ptr();
+    let ri_p = ri.as_ptr();
+    let ir_p = ir.as_ptr();
+    let ii_p = ii.as_ptr();
+
+    let mut p = 0usize;
+    while p + 4 <= parts {
+        let r0 = (parts - 1 - p) * HALF_BINS;
+        let r1 = (parts - 2 - p) * HALF_BINS;
+        let r2 = (parts - 3 - p) * HALF_BINS;
+        let r3 = (parts - 4 - p) * HALF_BINS;
+        let i0 = p * HALF_BINS;
+        let i1 = (p + 1) * HALF_BINS;
+        let i2 = (p + 2) * HALF_BINS;
+        let i3 = (p + 3) * HALF_BINS;
+        let mut b = 0usize;
+        while b < HALF_BINS {
+            // SAFETY: offsets bounded by `parts * HALF_BINS` and `HALF_BINS` per assert above.
+            unsafe {
+                let mut ar = _mm256_loadu_ps(acc_re_p.add(b));
+                let mut ai = _mm256_loadu_ps(acc_im_p.add(b));
+
+                macro_rules! mac_part {
+                    ($ro:expr, $io:expr) => {{
+                        let xr = _mm256_loadu_ps(rr_p.add($ro + b));
+                        let xi = _mm256_loadu_ps(ri_p.add($ro + b));
+                        let ir_v = _mm256_loadu_ps(ir_p.add($io + b));
+                        let ii_v = _mm256_loadu_ps(ii_p.add($io + b));
+                        ar = _mm256_fmadd_ps(xr, ir_v, ar);
+                        ar = _mm256_fnmadd_ps(xi, ii_v, ar);
+                        ai = _mm256_fmadd_ps(xr, ii_v, ai);
+                        ai = _mm256_fmadd_ps(xi, ir_v, ai);
+                    }};
+                }
+
+                mac_part!(r0, i0);
+                mac_part!(r1, i1);
+                mac_part!(r2, i2);
+                mac_part!(r3, i3);
+
+                _mm256_storeu_ps(acc_re_p.add(b), ar);
+                _mm256_storeu_ps(acc_im_p.add(b), ai);
+            }
+            b += 8;
+        }
+        p += 4;
+    }
+    while p < parts {
+        let ro = (parts - 1 - p) * HALF_BINS;
+        let io = p * HALF_BINS;
+        // SAFETY: sub-slices have exact length `HALF_BINS` and AVX2+FMA is active.
+        unsafe {
+            cmac_accumulate_avx2(
+                acc_re,
+                acc_im,
+                &rr[ro..ro + HALF_BINS],
+                &ri[ro..ro + HALF_BINS],
+                &ir[io..io + HALF_BINS],
+                &ii[io..io + HALF_BINS],
+            );
+        }
+        p += 1;
+    }
+}
+
 fn cmac_accumulate_scalar(
     acc_re: &mut [f32],
     acc_im: &mut [f32],

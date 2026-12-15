@@ -55,5 +55,6 @@
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
+    0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
     0xf8f50ab85e7b10bb, // CS_DrawBatch
 ]

@@ -258,4 +258,11 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones and
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (ported from iceboerg b6f894917):
+    // 64-lane console waves whose tile reductions / screen-space shadow rays
+    // need wave-wide semantics on 32-lane host waves to avoid half-tile shadow
+    // artifacts on AMD RDNA.
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]

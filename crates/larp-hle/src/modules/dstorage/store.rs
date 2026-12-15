@@ -46,6 +46,13 @@ pub(crate) fn check() -> bool {
         && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// `LARP_DSTORAGE_HIT_DIRECT` (on unless `0`): a hit targeting a transient
+/// [`super::Destination::Buffer`] reads directly into the destination and verifies CRC in place.
+pub(crate) fn direct() -> bool {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    *DIRECT.get_or_init(|| std::env::var_os("LARP_DSTORAGE_HIT_DIRECT").is_none_or(|v| v != "0"))
+}
+
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
 /// The layout of the two files.
 const FORMAT: u32 = 1;
@@ -164,7 +171,7 @@ impl Store {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Loc {
+pub(crate) struct Loc {
     offset: u64,
     path_len: u32,
     len: u32,
@@ -174,6 +181,10 @@ struct Loc {
 impl Loc {
     fn record_len(&self) -> u64 {
         (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+    }
+
+    pub(crate) fn decoded_len(&self) -> usize {
+        self.len as usize
     }
 }
 
@@ -728,26 +739,38 @@ impl Drop for Kept {
 }
 
 impl Wanted<'_> {
-    /// The stored result, checked, if there is one.
-    pub(crate) fn get(&self) -> Option<Stored> {
+    /// Where the stored result is, if present (a miss costs no file read).
+    pub(crate) fn find(&self) -> Option<Loc> {
         if STATE.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
         let store = STORE.get()?;
-        self.get_from(store)
+        let found = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied();
+        if found.is_none() {
+            MISSES.fetch_add(1, Relaxed);
+        }
+        found
     }
 
-    fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
-            MISSES.fetch_add(1, Relaxed);
-            return None;
-        };
-        match self.read(store, loc) {
-            Ok(stored) => {
+    /// Reads and validates the result at `loc`.
+    pub(crate) fn fetch(&self, loc: Loc) -> Option<Stored> {
+        let store = STORE.get()?;
+        self.counted(store, loc, self.read(store, loc))
+    }
+
+    /// Reads the result at `loc` directly into `out`, verifying its CRC in place.
+    pub(crate) fn fetch_into(&self, loc: Loc, out: &mut [u8]) -> Option<usize> {
+        let store = STORE.get()?;
+        self.counted(store, loc, self.read_into(store, loc, out))
+    }
+
+    fn counted<T>(&self, store: &Store, loc: Loc, read: Result<T, Unread>) -> Option<T> {
+        match read {
+            Ok(t) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
-                Some(stored)
+                Some(t)
             }
             Err(Unread::NoReader) => {
                 UNREADY.fetch_add(1, Relaxed);
@@ -761,6 +784,53 @@ impl Wanted<'_> {
                 }
                 None
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn get_from(&self, store: &Store) -> Option<Stored> {
+        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        self.counted(store, loc, self.read(store, loc))
+    }
+
+    /// Reads the record header into reusable scratch and the decoded body
+    /// straight into `out[..loc.len]`, checking magic/key/path and CRC in place.
+    fn read_into(&self, store: &Store, loc: Loc, out: &mut [u8]) -> Result<usize, Unread> {
+        let n = loc.len as usize;
+        let out = out.get_mut(..n).ok_or(Unread::Bad)?;
+        let head_len = RECORD_HEAD + loc.path_len as usize;
+        let body = loc.offset + head_len as u64;
+        let (head, read) = READER.with(|cell| {
+            let mut reader = cell.borrow_mut();
+            let mut head = std::mem::take(&mut reader.scratch);
+            let Some(file) = reader.file_for(&store.data) else {
+                reader.return_scratch(head);
+                return (Vec::new(), None);
+            };
+            if head.len() < head_len {
+                head.resize(head_len, 0);
+            }
+            let ok = read_all_at(file, &mut head[..head_len], loc.offset).is_ok()
+                && read_all_at(file, out, body).is_ok();
+            (head, Some(ok))
+        });
+        let ok = read.is_some_and(|r| {
+            r && head[..4] == RECORD_MAGIC.to_le_bytes()
+                && head[4..8] == loc.path_len.to_le_bytes()
+                && head[8..RECORD_HEAD] == self.key.0
+                && head[RECORD_HEAD..head_len] == *self.file.path.as_bytes()
+                && zlib_rs::crc32::crc32(0, out) == loc.crc
+        });
+        READER.with(|cell| cell.borrow_mut().return_scratch(head));
+        if read.is_none() {
+            Err(Unread::NoReader)
+        } else if ok {
+            Ok(n)
+        } else {
+            Err(Unread::Bad)
         }
     }
 

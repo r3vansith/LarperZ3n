@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -400,9 +400,9 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
+/// mode). Four parts cover 32,767 full-rate tiles (native 4K is 32,400 tiles).
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -869,10 +869,32 @@ mod split_tests {
         // 2560x1440: Tiles8 = 57,600 (1 part), Gather16x8 = 115,200 (2 parts).
         assert_eq!(parts_for(Screen::Tiles8, 2560, 1440), 1);
         assert_eq!(parts_for(Screen::Gather16x8, 2560, 1440), 2);
-        // 3840x2160: both need 2 parts.
+        // 3840x2160: Tiles8 = 129,600 (2 parts), Gather16x8 = 259,200 (4 parts).
         assert_eq!(parts_for(Screen::Tiles8, 3840, 2160), 2);
-        assert_eq!(parts_for(Screen::Gather16x8, 3840, 2160), 2);
+        assert_eq!(parts_for(Screen::Gather16x8, 3840, 2160), 4);
         // Unknown size falls back to full SPLIT.
         assert_eq!(parts_for(Screen::Tiles8, 0, 0), SPLIT);
+    }
+
+    #[test]
+    fn split_4_parts_covers_native_4k_final_gather() {
+        assert_eq!(SPLIT, 4);
+        assert_eq!(PART, 65_535);
+        assert_eq!(u64::from(SPLIT) * PART_BYTES, 48);
+        assert!(SOURCE.contains("static const uint SPLIT = 4;"));
+        let max_groups = SPLIT * PART;
+        assert_eq!(max_groups, 262_140);
+        // Native 4K (3840x2160): 240x135 = 32,400 16x16 tiles x 8 groups = 259,200 groups.
+        let native_4k_groups = 32_400u32 * 8;
+        assert!(native_4k_groups <= max_groups);
+        let split_parts = |groups_x: u32| -> [u32; 4] {
+            std::array::from_fn(|p| {
+                let before = (p as u32) * PART;
+                if groups_x > before { (groups_x - before).min(PART) } else { 0 }
+            })
+        };
+        assert_eq!(split_parts(115_200), [65_535, 49_665, 0, 0]);
+        assert_eq!(split_parts(native_4k_groups), [65_535, 65_535, 65_535, 62_595]);
+        assert_eq!(split_parts(max_groups), [65_535, 65_535, 65_535, 65_535]);
     }
 }
