@@ -45,17 +45,35 @@ struct Pass {
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
-const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// 16 MiB fits up to 4096x4096 BC7 mips without falling back to CPU detile.
+const SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
+    frame: AtomicU64,
+    idle_since: AtomicU64,
 }
 // A burst of high-detail textures used to allocate an unlimited number of
 // default-heap buffers on storage workers, then release them on the next
 // burst. Driver work there can block command recording for hundreds of ms.
-// Keep a small reusable pool. Overflow is detiled on the requesting CPU
-// worker, which already has the complete source data.
-const SCRATCH_ARENAS: usize = 2;
+// Keep a bounded, VRAM-aware reusable pool placed in `crate::heaps::Kind::Card`
+// so burst capacity scales without WDDM creation/teardown stalls, and idle
+// excess arenas return cleanly to the card buffer heap. Overflow is detiled on
+// the requesting CPU worker, which already has the complete source data.
+const SCRATCH_ARENAS_MAX: usize = 4;
+const SCRATCH_IDLE_MS: u64 = 10_000;
+
+/// Whether the expanded pool is active (`16 MiB × 4 arenas` placed in card
+/// heaps + idle trim, vodka #1310 / victory-bogdy v2.4.0); `LARP_DETILE_POOL=0`
+/// falls back to the legacy `8 MiB × 2` committed arenas.
+fn grown_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_DETILE_POOL"))
+}
+
+fn scratch_bytes() -> u64 {
+    if grown_pool() { SCRATCH_BYTES } else { SCRATCH_BYTES / 2 }
+}
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
@@ -73,50 +91,152 @@ impl<T> ScratchPool<T> {
 
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
+fn arena_limit_for(figures: Option<crate::cardmem::Figures>) -> usize {
+    match figures {
+        Some(f) if f.budget != 0 && f.used > f.budget => 1,
+        Some(f) if f.budget != 0 && f.used > f.target() => 2,
+        _ => SCRATCH_ARENAS_MAX,
+    }
+}
+
+fn current_arena_limit() -> usize {
+    if !grown_pool() {
+        return 2;
+    }
+    arena_limit_for(crate::cardmem::figures())
+}
+
 fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    output_buffer_in(
+        &SCRATCH,
+        bytes,
+        crate::frame::current(),
+        current_arena_limit(),
+        make,
+    )
 }
 
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
+    frame: u64,
+    limit: usize,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
+    let cap = scratch_bytes();
     let len = bytes.checked_next_multiple_of(512)?;
-    if len == 0 || len > SCRATCH_BYTES {
+    if len == 0 || len > cap {
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. Pack into an already-active arena from the same frame so same-frame
+    //    mips share one retire hold and minimize state transitions.
     for arena in &pool.arenas {
-        // The pool is the only owner once all submitted work has retired.
-        // Only this lock can hand out a new reservation on an idle arena.
+        if Arc::strong_count(arena) > 1 && arena.frame.load(Ordering::Relaxed) == frame {
+            let at = arena.used.load(Ordering::Relaxed);
+            if at + len <= cap {
+                arena.used.store(at + len, Ordering::Relaxed);
+                arena.idle_since.store(0, Ordering::Relaxed);
+                return Some((arena.buffer.clone(), at, arena.clone()));
+            }
+        }
+    }
+    // 2. Prefer a retired idle arena over re-pinning an older in-flight arena.
+    //    The pool is the only owner once all submitted work has retired; only
+    //    this lock can hand out a new reservation on an idle arena.
+    for arena in &pool.arenas {
+        if Arc::strong_count(arena) == 1 {
+            arena.used.store(len, Ordering::Relaxed);
+            arena.frame.store(frame, Ordering::Relaxed);
+            arena.idle_since.store(0, Ordering::Relaxed);
+            return Some((arena.buffer.clone(), 0, arena.clone()));
+        }
+    }
+    // 3. Grow up to the current VRAM-aware burst limit without holding the lock.
+    if !pool.creating && pool.arenas.len() < limit {
+        pool.creating = true;
+        drop(pool);
+        let buffer = make(cap);
+        let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+        pool.creating = false;
+        let arena = Arc::new(Scratch {
+            buffer: buffer?,
+            used: AtomicU64::new(len),
+            frame: AtomicU64::new(frame),
+            idle_since: AtomicU64::new(0),
+        });
+        pool.arenas.push(arena.clone());
+        return Some((arena.buffer.clone(), 0, arena));
+    }
+    // 4. Pool is at its limit (or another thread is growing it). Only share an
+    //    older-frame in-flight arena while it is under half full so nearly-full
+    //    arenas drain on the next GPU fence instead of being perpetually
+    //    re-pinned by small mips.
+    for arena in &pool.arenas {
         let at = if Arc::strong_count(arena) == 1 {
             0
         } else {
             arena.used.load(Ordering::Relaxed)
         };
-        if at + len <= SCRATCH_BYTES {
+        if at < cap / 2 && at + len <= cap {
             arena.used.store(at + len, Ordering::Relaxed);
+            arena.frame.store(frame, Ordering::Relaxed);
+            arena.idle_since.store(0, Ordering::Relaxed);
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
     }
-    if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
-        return None;
+    None
+}
+
+/// Releases idle scratch arenas beyond the warm reserve (or all idle arenas
+/// when VRAM is over budget). Called periodically from `heaps::trim_idle`.
+pub(crate) fn trim_idle() {
+    if !grown_pool() {
+        return;
     }
-    pool.creating = true;
-    drop(pool);
-    let buffer = make(SCRATCH_BYTES);
+    let figures = crate::cardmem::figures();
+    let over_budget = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
+    let limit = arena_limit_for(figures);
+    let keep = if over_budget { 0 } else { 1 };
+    let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
+    drop(dropped);
+}
+
+fn trim_idle_in<T>(
+    scratch: &Mutex<ScratchPool<T>>,
+    now_ms: u64,
+    limit: usize,
+    keep: usize,
+    idle_ms: u64,
+) -> Vec<Arc<Scratch<T>>> {
+    let mut dropped = Vec::new();
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    pool.creating = false;
-    let arena = Arc::new(Scratch {
-        buffer: buffer?,
-        used: AtomicU64::new(len),
+    let mut kept_idle = 0usize;
+    let mut total_remaining = pool.arenas.len();
+    let stamp = now_ms.max(1);
+    pool.arenas.retain(|arena| {
+        if Arc::strong_count(arena) > 1 {
+            arena.idle_since.store(0, Ordering::Relaxed);
+            return true;
+        }
+        let since = arena.idle_since.load(Ordering::Relaxed);
+        if since == 0 {
+            arena.idle_since.store(stamp, Ordering::Relaxed);
+        }
+        let over_limit = total_remaining > limit;
+        let expired = since != 0 && stamp.saturating_sub(since) >= idle_ms;
+        if keep == 0 || over_limit || (kept_idle >= keep && expired) {
+            total_remaining -= 1;
+            dropped.push(arena.clone());
+            return false;
+        }
+        kept_idle += 1;
+        true
     });
-    pool.arenas.push(arena.clone());
-    Some((arena.buffer.clone(), 0, arena))
+    dropped
 }
 
 fn pass() -> Option<&'static Pass> {
@@ -199,8 +319,20 @@ pub(crate) fn prepare(
     }
     let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
-    let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
+    let (output, output_at, scratch) = output_buffer(output_bytes, |size| {
+        if !grown_pool() {
+            return host.uav_buffer(Pool::Streamed, size);
+        }
+        crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::Card,
+            Pool::Streamed,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        .or_else(|| host.uav_buffer(Pool::Streamed, size))
+    })?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
@@ -319,7 +451,7 @@ mod tests {
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
         let pool = Mutex::new(ScratchPool::new());
         let make = |size| pool.try_lock().ok().map(|_| size);
-        let reserve = |size| output_buffer_in(&pool, size, make);
+        let reserve = |size| output_buffer_in(&pool, size, 1, 2, make);
         let first = reserve(1).unwrap();
         let rest = reserve(SCRATCH_BYTES - 512).unwrap();
         assert_eq!(rest.1, 512);
@@ -329,7 +461,7 @@ mod tests {
         drop(first);
         assert!(reserve(512).is_none());
         drop(rest);
-        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
+        let reused = output_buffer_in(&pool, 512, 2, 2, |_| panic!("should reuse")).unwrap();
         assert_eq!(reused.1, 0);
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
@@ -339,11 +471,46 @@ mod tests {
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
+        assert!(output_buffer_in(&pool, 512, 1, SCRATCH_ARENAS_MAX, |_| {
+            assert!(output_buffer_in(&pool, 512, 1, SCRATCH_ARENAS_MAX, |_| panic!("concurrent allocation")).is_none());
             None
         }).is_none());
-        assert!(output_buffer_in(&pool, 512, Some).is_some());
+        assert!(output_buffer_in(&pool, 512, 1, SCRATCH_ARENAS_MAX, Some).is_some());
+    }
+
+    #[test]
+    fn scratch_pool_trims_idle_arenas_and_respects_vram_limits() {
+        assert_eq!(arena_limit_for(None), SCRATCH_ARENAS_MAX);
+        assert_eq!(
+            arena_limit_for(Some(crate::cardmem::Figures {
+                budget: 16 << 30,
+                system: 16 << 30,
+                used: (15 << 30) + (512 << 20),
+            })),
+            2
+        );
+        assert_eq!(
+            arena_limit_for(Some(crate::cardmem::Figures {
+                budget: 16 << 30,
+                system: 16 << 30,
+                used: 17 << 30,
+            })),
+            1
+        );
+
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        let a = output_buffer_in(&pool, SCRATCH_BYTES, 1, SCRATCH_ARENAS_MAX, Some).unwrap();
+        let b = output_buffer_in(&pool, SCRATCH_BYTES, 2, SCRATCH_ARENAS_MAX, Some).unwrap();
+        let c = output_buffer_in(&pool, SCRATCH_BYTES, 3, SCRATCH_ARENAS_MAX, Some).unwrap();
+        drop((a, b, c));
+        // First tick stamps idle_since; nothing dropped yet while under limit.
+        assert!(trim_idle_in(&pool, 1_000, SCRATCH_ARENAS_MAX, 1, SCRATCH_IDLE_MS).is_empty());
+        // After SCRATCH_IDLE_MS, trims down to warm reserve (1).
+        let dropped = trim_idle_in(&pool, 1_000 + SCRATCH_IDLE_MS, SCRATCH_ARENAS_MAX, 1, SCRATCH_IDLE_MS);
+        assert_eq!(dropped.len(), 2);
+        // Under over-budget (keep = 0), drops the last idle arena immediately.
+        let dropped = trim_idle_in(&pool, 1_000 + SCRATCH_IDLE_MS, 1, 0, SCRATCH_IDLE_MS);
+        assert_eq!(dropped.len(), 1);
     }
 
     fn layout(

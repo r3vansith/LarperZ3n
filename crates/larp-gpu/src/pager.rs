@@ -993,16 +993,11 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
-/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
-/// the pool budget or arena room is exhausted. Must be called AFTER dropping
-/// [`Locked`] and [`state()`].
-fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
-    if backoff.is_zero() {
-        return;
-    }
-    let epoch = kind.epoch();
+/// Counts one refusal of `kind` against this thread's streak at `epoch`,
+/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let past_threshold = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1015,7 +1010,18 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
+    past_threshold
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget or arena room is exhausted. Must be called AFTER dropping
+/// [`Locked`] and [`state()`].
+fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    if backoff.is_zero() {
+        return;
+    }
+    let epoch = kind.epoch();
+    if !note_refusal(kind, epoch) {
         return;
     }
     kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
@@ -1025,8 +1031,28 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
+/// `LARP_REFUSAL_PARK=1`: the in-game refusal path parks past the burst as
+/// before, instead of yielding its core. Read once (larp #6659).
+fn refusal_park() -> bool {
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| larp_core::switch::on("LARP_REFUSAL_PARK"))
+}
+
+/// The in-game refusal path: past the burst, give the core away
+/// ([`std::thread::yield_now`]) instead of parking, unless [`refusal_park`]
+/// asks for the park (larp #6659).
+///
+/// A timed park is rounded up to the OS timer tick (~15.6 ms at default
+/// resolution), not [`REFUSAL_BACKOFF`]: when the title's frame thread waits
+/// on a streamed load while the pool is full, every refusal costs a tick and
+/// bursts freeze play. A yield returns immediately when nothing else is ready
+/// and hands the core to freeing threads when something is.
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if refusal_park() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
+        std::thread::yield_now();
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of

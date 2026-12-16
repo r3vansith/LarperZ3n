@@ -120,6 +120,8 @@ impl<H> Default for Pool<H> {
     }
 }
 // SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for Heap<ID3D12Heap> {}
+// SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool<ID3D12Heap> {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
@@ -356,11 +358,92 @@ fn put_back_locked<H>(
     }
 }
 
+/// The most bytes of card heaps that may wait for the release thread.
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+/// Card bytes waiting for the release thread or inside its driver call.
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an emptied card heap is released on the background `REAPER` thread
+/// (vodka 0.7.3 / victory-bogdy v2.4.0); `LARP_HEAP_RELEASE_THREAD=0` releases
+/// synchronously on the caller.
+fn release_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_HEAP_RELEASE_THREAD"))
+}
+
+/// Charges `bytes` to `pending` if a card heap release may wait: not at or
+/// past the card's target, and not beyond [`MAX_DEFERRED_BYTES`] in total.
+fn defer_card(bytes: u64, pending: &AtomicU64, card: Option<crate::cardmem::Figures>) -> bool {
+    if card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return false;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .is_ok()
+}
+
+fn release_one(place: crate::hostmem::Place, h: Heap<ID3D12Heap>) {
+    crate::hostmem::heap_of_pieces_gone(place, HEAP);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(h);
+}
+
+struct ReleaseBatch {
+    heaps: Vec<(crate::hostmem::Place, Heap<ID3D12Heap>)>,
+    /// Bytes to subtract from [`DEFERRED`] once released.
+    charged: u64,
+}
+
+impl Drop for ReleaseBatch {
+    fn drop(&mut self) {
+        for (place, heap) in self.heaps.drain(..) {
+            release_one(place, heap);
+        }
+        if self.charged != 0 {
+            DEFERRED.fetch_sub(self.charged, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Hands `batch` to the background release thread; released synchronously on
+/// the caller if the thread cannot be spawned or its bounded queue is full.
+fn reap(batch: ReleaseBatch) {
+    use std::sync::{OnceLock, mpsc};
+    static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
+    let worker = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<ReleaseBatch>(8);
+        std::thread::Builder::new()
+            .name("larp-heap-release".into())
+            .spawn(move || {
+                // SAFETY: lowers only this thread's priority so driver heap
+                // teardown never preempts title or command recording threads.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                rx.into_iter().for_each(drop);
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match worker {
+        // A batch that is not taken is dropped here, releasing it synchronously.
+        Some(tx) => drop(tx.try_send(batch)),
+        None => drop(batch),
+    }
+}
+
 /// Releases any extra empty system-memory heaps whose [`PC_EMPTY_HOLD`] grace
 /// period has expired, called periodically from `host::sweep` so idle systems
 /// reclaim extra 128 MiB heaps even when no further buffers are returned.
-/// Skips immediately if `POOLS` is contended.
+/// Also trims idle GPU detile scratch arenas. Skips heap trim immediately if
+/// `POOLS` is contended.
 pub(crate) fn trim_idle() {
+    crate::detile_gpu::trim_idle();
     let released = {
         let Ok(mut pools) = POOLS.try_lock() else { return };
         let has_extra = pools[1..]
@@ -377,15 +460,15 @@ pub(crate) fn trim_idle() {
         out
     };
     for h in released {
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        release_one(crate::hostmem::Place::Pc, h);
     }
 }
 
 /// A piece free again: joined with the free pieces beside it. A `Kind::Card`
-/// heap it leaves empty is released immediately unless it is its kind's spare;
-/// an extra empty system-memory heap is released once it has remained empty for
+/// heap it leaves empty is released immediately (deferred to the background
+/// `REAPER` thread while VRAM has headroom and backlog is under
+/// [`MAX_DEFERRED_BYTES`]) unless it is its kind's spare; an extra empty
+/// system-memory heap is released once it has remained empty for
 /// [`PC_EMPTY_HOLD`] (by `put_back` or periodic [`trim_idle`]).
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let is_card = kind == Kind::Card as usize;
@@ -394,11 +477,13 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         put_back_locked(&mut pools[kind], is_card, heap, at, len, std::time::Instant::now)
     };
     // Dropped outside the lock: the host's release of the heap(s).
+    let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
     for h in released {
-        let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        if is_card && release_thread() && defer_card(HEAP, &DEFERRED, crate::cardmem::figures()) {
+            reap(ReleaseBatch { heaps: vec![(place, h)], charged: HEAP });
+        } else {
+            release_one(place, h);
+        }
     }
 }
 
@@ -678,5 +763,34 @@ mod tests {
         let card_dropped = put_back_locked(&mut card_pool, true, 1, 0, piece, || base);
         assert_eq!(card_dropped.len(), 1);
         assert_eq!(card_dropped[0].heap, 11);
+    }
+
+    #[test]
+    fn defer_card_respects_cap_and_vram_target() {
+        let pending = AtomicU64::new(0);
+        let under = Some(crate::cardmem::Figures {
+            budget: 16 << 30,
+            system: 16 << 30,
+            used: 10 << 30,
+        });
+        let over = Some(crate::cardmem::Figures {
+            budget: 16 << 30,
+            system: 16 << 30,
+            used: 16 << 30,
+        });
+        // Refuses deferral at or past target.
+        assert!(!defer_card(HEAP, &pending, over));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+
+        // Allows up to MAX_DEFERRED_BYTES (256 MiB = 2 * 128 MiB), then refuses.
+        assert!(defer_card(HEAP, &pending, under));
+        assert!(defer_card(HEAP, &pending, under));
+        assert!(!defer_card(HEAP, &pending, under));
+        assert_eq!(pending.load(Ordering::Relaxed), MAX_DEFERRED_BYTES);
+
+        // Releasing one batch frees capacity again.
+        pending.fetch_sub(HEAP, Ordering::Relaxed);
+        assert!(defer_card(HEAP, &pending, None));
+        assert_eq!(pending.load(Ordering::Relaxed), MAX_DEFERRED_BYTES);
     }
 }
