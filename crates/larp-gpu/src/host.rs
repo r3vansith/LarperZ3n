@@ -2638,6 +2638,13 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// Ray Reconstruction HDR colour-buffer snapshots recorded into this list.
+    rr_before_transp: std::sync::atomic::AtomicU64,
+    rr_before_dof: std::sync::atomic::AtomicU64,
+    rr_after_dof: std::sync::atomic::AtomicU64,
+    rr_before_sss: std::sync::atomic::AtomicU64,
+    rr_after_sss: std::sync::atomic::AtomicU64,
+    rr_sss_target: std::sync::atomic::AtomicUsize,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -7361,6 +7368,12 @@ impl Host {
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                rr_before_transp: std::sync::atomic::AtomicU64::new(0),
+                rr_before_dof: std::sync::atomic::AtomicU64::new(0),
+                rr_after_dof: std::sync::atomic::AtomicU64::new(0),
+                rr_before_sss: std::sync::atomic::AtomicU64::new(0),
+                rr_after_sss: std::sync::atomic::AtomicU64::new(0),
+                rr_sss_target: std::sync::atomic::AtomicUsize::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -10584,6 +10597,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                crate::rrcolor::submitted(list.take_rr_snapshots());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -11503,6 +11517,12 @@ impl HostList {
         }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.rr_before_transp.store(0, Ordering::Relaxed);
+        self.rr_before_dof.store(0, Ordering::Relaxed);
+        self.rr_after_dof.store(0, Ordering::Relaxed);
+        self.rr_before_sss.store(0, Ordering::Relaxed);
+        self.rr_after_sss.store(0, Ordering::Relaxed);
+        self.rr_sss_target.store(0, Ordering::Relaxed);
         if used & USED_CARD_CONSTANTS != 0 {
             return_card_constants(&self.card_constants);
         }
@@ -11997,6 +12017,65 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn rr_before_transp(&self) -> u64 {
+        self.rr_before_transp.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_rr_before_transp(&self, id: u64) {
+        self.rr_before_transp.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rr_before_dof(&self) -> u64 {
+        self.rr_before_dof.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_rr_before_dof(&self, id: u64) {
+        self.rr_before_dof.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rr_after_dof(&self) -> u64 {
+        self.rr_after_dof.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_rr_after_dof(&self, id: u64) {
+        self.rr_after_dof.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rr_before_sss(&self) -> u64 {
+        self.rr_before_sss.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_rr_before_sss(&self, id: u64) {
+        self.rr_before_sss.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rr_after_sss(&self) -> u64 {
+        self.rr_after_sss.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_rr_after_sss(&self, id: u64) {
+        self.rr_after_sss.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_rr_sss_target(&self, target: usize) {
+        self.rr_sss_target.store(target, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_rr_sss_target(&self) -> usize {
+        self.rr_sss_target.swap(0, Ordering::Relaxed)
+    }
+
+    /// Takes all Ray Reconstruction HDR colour snapshots recorded into this list for submission.
+    pub(crate) fn take_rr_snapshots(&self) -> crate::rrcolor::ListSnapshots {
+        crate::rrcolor::ListSnapshots {
+            before_transp: self.rr_before_transp.swap(0, Ordering::Relaxed),
+            before_dof: self.rr_before_dof.swap(0, Ordering::Relaxed),
+            after_dof: self.rr_after_dof.swap(0, Ordering::Relaxed),
+            before_sss: self.rr_before_sss.swap(0, Ordering::Relaxed),
+            after_sss: self.rr_after_sss.swap(0, Ordering::Relaxed),
+        }
     }
 
     /// Whether nothing recorded since the list was opened does any work:

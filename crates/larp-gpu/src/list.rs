@@ -954,6 +954,7 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     let _prof = crate::drawprof::span(crate::drawprof::Bucket::CloseReset);
     if let Some(host) = host_list(this) {
+        crate::rrcolor::before_list_close(host);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }

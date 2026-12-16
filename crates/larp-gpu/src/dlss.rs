@@ -1772,7 +1772,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1900,6 +1900,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
             _ => None,
         };
+        // Optional RR guides (`darner` `c1df03ce7`): ColorBeforeTransparency, DoF, SSS, ResponsivityMask.
+        let rr_extra = if rr {
+            let color_res = crate::resource::host_copy_made(title_color).map(|h| h.texture.clone());
+            let depth_res = crate::resource::host_copy_made(title_depth).map(|h| h.texture.clone());
+            let cg = color_res.as_ref().map(|c| {
+                crate::rrcolor::prepare(list, title_color, c, title_depth as usize, render, crate::gbuffer::FRESH_FRAMES)
+            });
+            let resp = depth_res.as_ref().and_then(|d| {
+                crate::cardzones::own(list, "layer: RR responsivity mask");
+                crate::rrresp::record(list, render, d, masks.reactive.resource, masks.composition.resource)
+            });
+            Some((cg, resp))
+        } else {
+            None
+        };
         crate::cardzones::own(list, if rr { "layer: upscaler (DLSS-RR)" } else { "layer: upscaler (DLSS)" });
         // (`LARP_WATER_MASK`) The title's reactive mask, moved for the read where it is not readable.
         let bias = crate::watermask::bias(list, &masks);
@@ -1941,6 +1956,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let [to_view, to_clip] = &mut *kept;
                 map.set_pointer(c"WorldToViewMatrix", to_view.as_mut_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_mut_ptr().cast());
+            }
+            if let Some((cg, resp)) = &rr_extra {
+                let cbt = cg
+                    .as_ref()
+                    .and_then(|g| g.color_before_transparency.as_ref())
+                    .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw);
+                let dof_g = cg
+                    .as_ref()
+                    .and_then(|g| g.dof_guide.as_ref())
+                    .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw);
+                let sss_g = cg
+                    .as_ref()
+                    .and_then(|g| g.sss_guide.as_ref())
+                    .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw);
+                let resp_m = resp.as_ref().map_or(std::ptr::null_mut(), ID3D12Resource::as_raw);
+                map.set_resource(c"DLSSD.ColorBeforeTransparency", cbt);
+                map.set_resource(c"DLSSD.DepthOfFieldGuide", dof_g);
+                map.set_resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", sss_g);
+                map.set_resource(c"DLSSD.ResponsivityMask", resp_m);
+                map.set_u32(c"DLSSD.ColorBeforeTransparency.Subrect.Base.X", 0);
+                map.set_u32(c"DLSSD.ColorBeforeTransparency.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSSD.DepthOfFieldGuide.Subrect.Base.X", 0);
+                map.set_u32(c"DLSSD.DepthOfFieldGuide.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide.Subrect.Base.X", 0);
+                map.set_u32(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSSD.ResponsivityMask.Subrect.Base.X", 0);
+                map.set_u32(c"DLSSD.ResponsivityMask.Subrect.Base.Y", 0);
             }
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);

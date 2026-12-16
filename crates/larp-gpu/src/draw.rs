@@ -6291,6 +6291,9 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if crate::rrcolor::wanted() {
+            self.before_rr_color_draw(list);
+        }
         let ran = if self.prepare_for(list, false, true) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -8679,6 +8682,15 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// Ray Reconstruction HDR colour-buffer snapshot hook (`ColorBeforeTransparency`,
+    /// pre-DoF, pre/post-SSS). Returns `true` when an `after_dof` copy is needed after the draw.
+    fn before_rr_color_draw(&self, list: &HostList) -> bool {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        crate::rrcolor::before_draw(list, &self.targets, self.depth, p)
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -8698,6 +8710,7 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
+        let after_dof = crate::rrcolor::wanted() && self.before_rr_color_draw(list);
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -8739,6 +8752,9 @@ impl State {
                     list.list
                         .DrawInstanced(count, instances, from, first_instance)
                 };
+            }
+            if after_dof {
+                crate::rrcolor::after_dof_draw(list, &self.targets);
             }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -9007,6 +9023,7 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
+        let after_dof = !lost && crate::rrcolor::wanted() && self.before_rr_color_draw(list);
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -9033,6 +9050,9 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
+            }
+            if after_dof {
+                crate::rrcolor::after_dof_draw(list, &self.targets);
             }
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -9211,6 +9231,9 @@ impl State {
             (clamped, at)
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
+        let after_dof = kind != DISPATCH
+            && crate::rrcolor::wanted()
+            && crate::rrcolor::before_draw(list, &self.targets, self.depth, p);
         let ran = match kind {
             DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED),
             MESH => self.prepare_with(list, p, false),
@@ -9276,6 +9299,8 @@ impl State {
         if kind == DISPATCH {
             list.bump_indirect_epoch();
         order_compute_output(list, p);
+        } else if after_dof {
+            crate::rrcolor::after_dof_draw(list, &self.targets);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

@@ -580,11 +580,79 @@ impl Stage {
     }
 }
 
+/// Precomputed pass classification for Ray Reconstruction HDR scene-colour hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RrPassKind {
+    /// Opaque deferred lighting, additive lights, sky, or unrelated compute.
+    Other,
+    /// Forward transparent or glass mesh pass targeting the HDR scene colour buffer.
+    MeshAlpha,
+    /// Forward particle or non-additive alpha-blended pass targeting the HDR scene colour buffer.
+    ParticleAlpha,
+    /// Screen-space subsurface scattering resolve pass (adds scattered light into HDR scene colour).
+    SssResolve,
+    /// Depth-of-field composite pass targeting the render-resolution HDR scene colour buffer.
+    DofComposite,
+}
+
+/// Pixel shader hashes of the engine's subsurface scattering resolve pass.
+const SSS_RESOLVE_HASHES: [&str; 2] = ["e070816c3b889df0", "3fda18401a281695"];
+
+/// Classifies a pipeline once at creation for Ray Reconstruction HDR colour-buffer snapshots.
+pub(crate) fn classify_rr_pass(
+    compute: bool,
+    mesh: bool,
+    stages: &[Stage],
+    rt0_blend: Option<&D3D12_RENDER_TARGET_BLEND_DESC>,
+) -> RrPassKind {
+    if stages.iter().any(|s| {
+        crate::dof::program(s.shader.hash.as_str()).is_some_and(|p| p.role == crate::dof::Role::Composite)
+    }) {
+        return RrPassKind::DofComposite;
+    }
+    if compute {
+        return RrPassKind::Other;
+    }
+    if stages.iter().any(|s| SSS_RESOLVE_HASHES.contains(&s.shader.hash.as_str())) {
+        return RrPassKind::SssResolve;
+    }
+    let Some(b) = rt0_blend else {
+        return if mesh { RrPassKind::MeshAlpha } else { RrPassKind::Other };
+    };
+    let blend_on = b.BlendEnable.as_bool();
+    let additive = blend_on && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_ONE;
+    if additive {
+        return RrPassKind::Other;
+    }
+    if mesh {
+        return RrPassKind::MeshAlpha;
+    }
+    let dual_source = blend_on
+        && matches!(
+            b.SrcBlend,
+            D3D12_BLEND_SRC1_COLOR | D3D12_BLEND_INV_SRC1_COLOR | D3D12_BLEND_SRC1_ALPHA | D3D12_BLEND_INV_SRC1_ALPHA
+        )
+        || blend_on
+            && matches!(
+                b.DestBlend,
+                D3D12_BLEND_SRC1_COLOR
+                    | D3D12_BLEND_INV_SRC1_COLOR
+                    | D3D12_BLEND_SRC1_ALPHA
+                    | D3D12_BLEND_INV_SRC1_ALPHA
+            );
+    if dual_source || blend_on {
+        return RrPassKind::ParticleAlpha;
+    }
+    RrPassKind::Other
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Precomputed role for Ray Reconstruction HDR colour-buffer hooks.
+    pub(crate) rr_pass: RrPassKind,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -1172,9 +1240,11 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let rr_pass = classify_rr_pass(true, false, &bound, None);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                rr_pass,
                 pso,
                 root,
                 stages: bound,
@@ -1228,9 +1298,11 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let rr_pass = classify_rr_pass(false, true, &bound, Some(&g.blend.RenderTarget[0]));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                rr_pass,
                 pso,
                 root,
                 stages: bound,
@@ -1353,9 +1425,11 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let rr_pass = classify_rr_pass(false, false, &bound, Some(&g.blend.RenderTarget[0]));
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            rr_pass,
             pso,
             root,
             stages: bound,

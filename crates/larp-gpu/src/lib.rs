@@ -57,9 +57,11 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 mod gbuffer;
+mod rrcolor;
 mod rrdecode;
 mod rrfixes;
 mod rrhold;
+mod rrresp;
 mod rrspec;
 mod watermask;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
