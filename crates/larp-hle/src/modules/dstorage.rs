@@ -485,8 +485,10 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
-    /// Requests to start, or staging space freed.
+    /// Requests to start, or staging space freed (primary workers).
     work: Condvar,
+    /// Overflow burst workers sleeping until primaries are saturated.
+    burst_work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
 }
@@ -519,8 +521,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
-    /// Updated under the lane lock on either side of Condvar::wait.
+    /// Updated under the lane lock on either side of Condvar::wait (primary workers only).
     sleepers: usize,
+    /// Overflow burst workers currently sleeping on `Scheduler::burst_work`.
+    burst_sleepers: usize,
     completion_waiters: usize,
     /// Primary worker count and how many primaries are currently executing a job.
     primary_workers: usize,
@@ -673,6 +677,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     sleepers: 0,
+                    burst_sleepers: 0,
                     completion_waiters: 0,
                     primary_workers: 0,
                     busy_primaries: 0,
@@ -683,6 +688,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
+                burst_work: Condvar::new(),
                 finished: Condvar::new(),
             })
         })
@@ -735,19 +741,26 @@ impl Scheduler {
     }
 
     /// Publishes newly available reads under the lane lock and wakes only as
-    /// many sleeping workers as there are new reads (avoiding thundering herd).
+    /// many sleeping primary workers as there are new reads (avoiding thundering
+    /// herd), plus overflow burst workers if primaries are already saturated.
     fn publish(&self, lanes: &mut Lanes, id: u64) {
         let reads = lanes.submit(id);
         let wake = reads.min(lanes.sleepers);
-        if wake == 0 {
-            return;
-        }
-        if wake == lanes.sleepers {
-            self.work.notify_all();
-        } else {
-            for _ in 0..wake {
-                self.work.notify_one();
+        if wake > 0 {
+            if wake == lanes.sleepers {
+                self.work.notify_all();
+            } else {
+                for _ in 0..wake {
+                    self.work.notify_one();
+                }
             }
+        }
+        self.wake_burst(lanes);
+    }
+
+    fn wake_burst(&self, lanes: &Lanes) {
+        if lanes.burst_sleepers > 0 && lanes.burst_needed() {
+            self.burst_work.notify_all();
         }
     }
 
@@ -835,19 +848,26 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
     let mut lanes = scheduler.lock();
     loop {
         if burst && !lanes.burst_needed() {
-            lanes.sleepers += 1;
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            lanes.sleepers -= 1;
+            lanes.burst_sleepers += 1;
+            lanes = scheduler.burst_work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.burst_sleepers -= 1;
             continue;
         }
         let Some(mut job) = lanes.start() else {
-            lanes.sleepers += 1;
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            lanes.sleepers -= 1;
+            if burst {
+                lanes.burst_sleepers += 1;
+                lanes = scheduler.burst_work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                lanes.burst_sleepers -= 1;
+            } else {
+                lanes.sleepers += 1;
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                lanes.sleepers -= 1;
+            }
             continue;
         };
         if !burst {
             lanes.busy_primaries += 1;
+            scheduler.wake_burst(&lanes);
         }
         let next = if prefetch {
             lanes
@@ -871,6 +891,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
                 scheduler.work.notify_all();
+                scheduler.wake_burst(&lanes);
             }
         }
         // A read into a mip handle's transient buffer: its bytes are in
@@ -896,6 +917,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
+            scheduler.wake_burst(&lanes);
         }
         if lanes.completion_waiters != 0 {
             scheduler.finished.notify_all();
@@ -2016,6 +2038,7 @@ mod queue_tests {
             staging,
             starved: false,
             sleepers: 0,
+            burst_sleepers: 0,
             completion_waiters: 0,
             primary_workers: 4,
             busy_primaries: 0,
