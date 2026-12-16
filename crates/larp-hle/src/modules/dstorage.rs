@@ -522,6 +522,12 @@ struct Lanes {
     /// Updated under the lane lock on either side of Condvar::wait.
     sleepers: usize,
     completion_waiters: usize,
+    /// Primary worker count and how many primaries are currently executing a job.
+    primary_workers: usize,
+    busy_primaries: usize,
+    /// Queue depth threshold at which overflow burst workers wake while all
+    /// primary workers are saturated (or immediately for High/Realtime lanes).
+    burst_threshold: Option<usize>,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -622,6 +628,34 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     cpu_cap.min(memory_cap(ram_gib))
 }
 
+fn default_burst_workers(primary: usize, parallelism: usize) -> usize {
+    if parallelism >= 8 && primary <= 6 {
+        (8usize.saturating_sub(primary)).min(2)
+    } else {
+        0
+    }
+}
+
+/// Extra `BELOW_NORMAL`-priority overflow workers that sleep during light
+/// streaming and wake when all primary workers are saturated during loading
+/// screens or fast driving bursts (`LARP_DSTORAGE_BURST=0..8`).
+fn burst_workers_for(primary: usize, parallelism: usize) -> usize {
+    match std::env::var("LARP_DSTORAGE_BURST") {
+        Ok(v) => {
+            let trimmed = v.trim();
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false") {
+                0
+            } else {
+                trimmed
+                    .parse::<usize>()
+                    .map(|n| n.clamp(0, 8))
+                    .unwrap_or_else(|_| default_burst_workers(primary, parallelism))
+            }
+        }
+        Err(_) => default_burst_workers(primary, parallelism),
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -640,6 +674,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     starved: false,
                     sleepers: 0,
                     completion_waiters: 0,
+                    primary_workers: 0,
+                    busy_primaries: 0,
+                    burst_threshold: None,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
@@ -663,11 +700,29 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| work(scheduler, false))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        let burst_target = burst_workers_for(started, parallelism);
+        let burst_started = (0..burst_target)
+            .filter(|i| {
+                std::thread::Builder::new()
+                    .name(format!("dstorage burst {i}"))
+                    .spawn(|| work(scheduler, true))
+                    .is_ok()
+            })
+            .count();
+        {
+            let mut lanes = scheduler.lock();
+            lanes.primary_workers = started;
+            lanes.burst_threshold = (burst_started > 0).then_some(started.max(2));
+        }
+        tracing::info!(
+            workers = started,
+            burst = burst_started,
+            "dstorage: workers"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -758,11 +813,14 @@ fn storage_below_normal() -> bool {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// Overflow `burst` workers always run at `THREAD_PRIORITY_BELOW_NORMAL` and
+/// stay asleep until all primary workers are saturated and backlog exceeds the
+/// burst threshold (or a High/Realtime lane is waiting).
+fn work(scheduler: &'static Scheduler, burst: bool) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread.
     unsafe {
-        let prio = if storage_below_normal() {
+        let prio = if burst || storage_below_normal() {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
         } else {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
@@ -776,12 +834,21 @@ fn work(scheduler: &'static Scheduler) {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     let mut lanes = scheduler.lock();
     loop {
+        if burst && !lanes.burst_needed() {
+            lanes.sleepers += 1;
+            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.sleepers -= 1;
+            continue;
+        }
         let Some(mut job) = lanes.start() else {
             lanes.sleepers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             lanes.sleepers -= 1;
             continue;
         };
+        if !burst {
+            lanes.busy_primaries += 1;
+        }
         let next = if prefetch {
             lanes
                 .lanes
@@ -823,6 +890,9 @@ fn work(scheduler: &'static Scheduler) {
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
+        if !burst {
+            lanes.busy_primaries -= 1;
+        }
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
@@ -834,6 +904,28 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// Returns true when overflow burst workers should wake to help drain a
+    /// loading or driving burst: all primary workers are busy AND either the
+    /// queued backlog meets `burst_threshold` or a High/Realtime lane is waiting.
+    fn burst_needed(&self) -> bool {
+        let Some(thresh) = self.burst_threshold else {
+            return false;
+        };
+        if self.busy_primaries < self.primary_workers {
+            return false;
+        }
+        let mut waiting = 0usize;
+        for lane in self.lanes.values() {
+            if lane.class >= 2 && !lane.reads.is_empty() {
+                return true;
+            }
+            waiting += lane.reads.len();
+            if waiting >= thresh {
+                return true;
+            }
+        }
+        false
+    }
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -1925,6 +2017,9 @@ mod queue_tests {
             starved: false,
             sleepers: 0,
             completion_waiters: 0,
+            primary_workers: 4,
+            busy_primaries: 0,
+            burst_threshold: None,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
@@ -2178,5 +2273,49 @@ mod queue_tests {
         assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn burst_workers_defaults_and_caps() {
+        assert_eq!(default_burst_workers(4, 12), 2);
+        assert_eq!(default_burst_workers(6, 12), 2);
+        assert_eq!(default_burst_workers(7, 12), 0);
+        assert_eq!(default_burst_workers(8, 12), 0);
+        assert_eq!(default_burst_workers(4, 8), 2);
+        assert_eq!(default_burst_workers(4, 6), 0);
+    }
+
+    #[test]
+    fn burst_needed_only_when_primaries_saturated_and_backlog_or_urgent() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.primary_workers = 4;
+        lanes.burst_threshold = Some(4);
+        lanes.lanes.insert(1, Lane::new(0, 16)); // normal (class 1)
+        lanes.lanes.insert(2, Lane::new(1, 16)); // high (class 2)
+
+        for _ in 0..4 {
+            push_read(&mut lanes, 1, 1 << 20);
+        }
+        // Primaries not saturated -> burst stays asleep.
+        lanes.busy_primaries = 3;
+        assert!(!lanes.burst_needed());
+
+        // All primaries busy + waiting >= 4 -> burst wakes.
+        lanes.busy_primaries = 4;
+        assert!(lanes.burst_needed());
+
+        // Drop backlog below threshold -> burst sleeps again.
+        let mut lanes = test_lanes(32 << 20);
+        lanes.primary_workers = 4;
+        lanes.busy_primaries = 4;
+        lanes.burst_threshold = Some(4);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        lanes.lanes.insert(2, Lane::new(1, 16));
+        push_read(&mut lanes, 1, 1 << 20);
+        assert!(!lanes.burst_needed());
+
+        // A single High-priority read wakes burst immediately when primaries are full.
+        push_read(&mut lanes, 2, 1 << 20);
+        assert!(lanes.burst_needed());
     }
 }

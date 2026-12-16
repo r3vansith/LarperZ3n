@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -55,6 +55,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // The APU heap.
 
 struct Block {
+    host: usize,
     size: usize,
     apu: u32,
     layout: Layout,
@@ -64,9 +65,20 @@ struct Block {
     locked: bool,
 }
 
+impl Drop for Block {
+    fn drop(&mut self) {
+        let ptr = self.host as *mut u8;
+        if self.locked {
+            unlock_audio_pages(ptr, self.layout.size());
+        }
+        // SAFETY: allocated by `heap_alloc` with this layout.
+        unsafe { std::alloc::dealloc(ptr, self.layout) };
+    }
+}
+
 struct Heap {
     /// By host address.
-    blocks: BTreeMap<usize, Block>,
+    blocks: BTreeMap<usize, Arc<Block>>,
     /// Host address by device address.
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
@@ -78,7 +90,7 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
@@ -154,28 +166,45 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
-        .ok()
-        .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-            Some((layout, apu))
-        });
-    let Some((layout, apu)) = fit else {
+    let Ok(layout) = Layout::from_size_align(size.max(1), align.max(16)) else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    let Ok(size_u32) = u32::try_from(layout.size()) else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    let apu = {
+        let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
+        heap.take(size_u32, align as u32)
+    };
+    let Some(apu) = apu else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    // Allocate, zero, and optionally VirtualLock outside the HEAP lock so
+    // concurrent audio-thread `heap_map` / `heap_unmap` / `heap_bytes`
+    // lookups never stall on large host allocations.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+        let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
+        heap.give_back(apu, apu + size_u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
-    heap.by_apu.insert(apu, ptr as usize);
+    let block = Arc::new(Block {
+        host: ptr as usize,
+        size,
+        apu,
+        layout,
+        non_cached,
+        locked,
+    });
+    {
+        let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
+        heap.blocks.insert(ptr as usize, block);
+        heap.by_apu.insert(apu, ptr as usize);
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -185,18 +214,17 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
-    let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
-        return;
+    let block = {
+        let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
+        let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
+            return;
+        };
+        heap.by_apu.remove(&block.apu);
+        heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+        block
     };
-    heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
-    drop(heap);
-    if block.locked {
-        unlock_audio_pages(ptr, block.layout.size());
-    }
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // `Block::drop` runs `unlock_audio_pages` + `dealloc` off-lock.
+    drop(block);
 }
 
 
@@ -320,7 +348,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -337,7 +365,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -348,7 +376,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -362,7 +390,7 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     heap_range_fits(heap.blocks[&host].size, offset, len)
@@ -426,7 +454,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -1708,7 +1736,8 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            HEAP.read()
+                .unwrap_or_else(|e| e.into_inner())
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)
