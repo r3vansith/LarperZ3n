@@ -947,6 +947,9 @@ struct Lower<'a> {
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
     quad_live_on: HashSet<Value>,
+    /// The SGPR values of first-lane reads a helper lane takes its own value of
+    /// ([`Self::helper_reads_own`]): they may differ between the lanes of the host wave (#1118).
+    helper_own: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -3770,6 +3773,7 @@ impl<'a> Lower<'a> {
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
+            helper_own: HashSet::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -7953,6 +7957,55 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
+    /// Whether the scalar load at `load` (a descriptor's) reads at an address made from a
+    /// first-lane read that helper lanes take their own value of ([`Self::helper_reads_own`],
+    /// `helper_own`), through scalar instructions and phis (darner #1118). Its descriptor then
+    /// may differ between the lanes of the host wave, and a handle made from it must say so
+    /// (`NonUniformResourceIndex`): AMD's compilers otherwise take one lane's descriptor for the
+    /// whole wave. Every other descriptor address stays as uniform as the console's.
+    fn helper_address(&self, load: Site) -> bool {
+        if self.helper_own.is_empty() || !super::nonuniform_helper_on() {
+            return false;
+        }
+        let p = self.x.p;
+        let li = &p.blocks[load.0].insts[load.1];
+        let mut todo: Vec<Value> = li
+            .reads
+            .iter()
+            .filter(|r| matches!(r.0, Reg::S(_)))
+            .map(|r| r.1)
+            .collect();
+        let mut seen: HashSet<Value> = HashSet::new();
+        while let Some(v) = todo.pop() {
+            if self.helper_own.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return true;
+            }
+            if let Some(&(b, i)) = self.phi_at.get(&v) {
+                todo.extend(p.blocks[b].phis[i].args.iter().copied());
+            } else if let Some(&b) = self.def_block.get(&v) {
+                let def = p.blocks[b]
+                    .insts
+                    .iter()
+                    .find(|i| i.writes.iter().any(|w| w.1 == v));
+                if let Some(def) = def.filter(|d| d.name().starts_with("s_")) {
+                    todo.extend(
+                        def.reads
+                            .iter()
+                            .filter(|r| !matches!(r.0, Reg::V(_)))
+                            .map(|r| r.1),
+                    );
+                }
+            }
+        }
+        false
+    }
+
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
     /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
     /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
@@ -10552,8 +10605,10 @@ impl<'a> Lower<'a> {
                 let index = self.heap_index(*load, *first, sampler)?;
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                // each lane's own entry (see `resource::Waterfall`); a load at
+                // an address a helper lane has its own of may too (darner #1118).
+                let per_lane =
+                    self.x.res.waterfall.loads.contains(load) || self.helper_address(*load);
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -10913,8 +10968,12 @@ impl<'a> Lower<'a> {
                 }
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                (entry, self.x.res.waterfall.loads.contains(load))
+                // each lane's own entry (see `resource::Waterfall`), as may a
+                // load at an address a helper lane has its own of (darner #1118).
+                (
+                    entry,
+                    self.x.res.waterfall.loads.contains(load) || self.helper_address(*load),
+                )
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
@@ -13970,6 +14029,9 @@ impl<'a> Lower<'a> {
                     mine
                 };
                 let r = self.helper_reads_own(a, r);
+                if self.s.pixel {
+                    self.helper_own.extend(inst.writes.first().map(|w| w.1));
+                }
                 int(self, r)
             }
             "v_dot4_i32_i8" | "v_dot4c_i32_i8" => {
@@ -14191,10 +14253,22 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// Source `k` of a 16-bit operation in the low 16 bits (the rest 0):
-    /// op_sel (or an SDWA word select) picks the high half; inline float
+    /// Source `k` of a 16-bit float operation in the low 16 bits (the rest
+    /// 0): op_sel (or an SDWA word select) picks the high half; inline float
     /// constants are f16 values here.
     fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, false)
+    }
+
+    /// [`Self::half_src`] of a 16-bit integer operation: an inline float
+    /// constant is the f32's bits, as for packed integer operations
+    /// (LLVM's `getInlineEncodingV216`), so 1.0 reads 0x0000, or 0x3F80
+    /// with op_sel.
+    fn half_int_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, true)
+    }
+
+    fn half_of(&mut self, inst: &Inst, k: usize, int: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -14210,6 +14284,7 @@ impl<'a> Lower<'a> {
         }
         let x = match self.src0 {
             Some(x) if k == 0 => x,
+            _ if int => self.operand(inst, &op)?,
             _ => self.f16_operand(inst, &op)?,
         };
         let c = self.cur;
@@ -14483,7 +14558,7 @@ impl<'a> Lower<'a> {
         if float1.contains(&name) {
             let r = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
-                    let mut x = self.half_src(inst, 0)?;
+                    let mut x = self.half_int_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
                         let k16 = self.s.m.i32(16);
                         let t = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -14560,7 +14635,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a 16-bit integer operation");
         }
         let r = {
-            let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
             let k16 = self.s.m.i32(16);
             let sext = |l: &mut Self, x: V| {
                 let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -15117,13 +15192,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -15138,7 +15217,12 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // Ported from larpcity/larp#2257 / vodka-rdna#141: keep a wave32 pixel/vertex
+                    // program's lane number below 32 on 64-lane host waves (AMD Windows/RADV).
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -15297,7 +15381,7 @@ impl<'a> Lower<'a> {
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
-                    let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                    let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                     if ty == "i16" {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {
@@ -18883,9 +18967,8 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
-    /// Extract symbol and named-struct strings from a DXIL bitcode stream
-    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    /// Walk every unabbreviated LLVM 3.7 bitcode record in a DXIL container.
+    fn dxil_records(dxil: &[u8], mut f: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -18929,7 +19012,6 @@ mod int_image_load_tests {
         }
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
-        let mut names = Vec::new();
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -18955,20 +19037,182 @@ mod int_image_load_tests {
                         ops.push(b.vbr(6));
                     }
                     let blk = stack.last().map(|s| s.0);
-                    if blk == Some(14) && code == 1 && ops.len() > 1 {
-                        // VALUE_SYMTAB_BLOCK: [val_id, chars...]
-                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    } else if blk == Some(17) && code == 19 && !ops.is_empty() {
-                        // TYPE_BLOCK STRUCT_NAME: [chars...]
-                        let s: String = ops.iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    }
+                    f(blk, code, &ops);
                 }
                 _ => break,
             }
         }
+    }
+
+    /// Extract symbol and named-struct strings from a DXIL bitcode stream
+    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
+    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+                let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                // TYPE_BLOCK STRUCT_NAME: [chars...]
+                let s: String = ops.iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            }
+        });
         names
+    }
+
+    /// The `and` instructions of the emitted function.
+    fn dxil_ands(dxil: &[u8]) -> usize {
+        let mut ands = 0;
+        dxil_records(dxil, |blk, code, ops| {
+            // FUNCTION_BLOCK INST_BINOP: [lhs, rhs, opcode(, flags)], opcode 10 = and
+            if blk == Some(12) && code == 2 && ops.get(2) == Some(&10) {
+                ands += 1;
+            }
+        });
+        ands
+    }
+
+    /// A pixel program that writes its lane's own number to its target, as a
+    /// console wave of 32 or of 64 lanes: the count of all lanes below this one
+    /// in the wave's low half (`lo`), in its high half (`hi`), or in both, which
+    /// is how the number of a lane of a 64-lane wave is taken.
+    fn emit_lane_number_ps(wave64: bool, lo: bool, hi: bool) -> Vec<u8> {
+        // (v_mbcnt_lo_u32_b32 v4, -1, 0;) (v_mbcnt_hi_u32_b32 v4, -1, 0 or v4;)
+        // v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
+        let mut words = Vec::new();
+        if lo {
+            words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
+        }
+        if hi {
+            words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
+        }
+        words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        pixel_test(&words, wave64, Vec::new(), |parts| super::lower(parts).expect("lower").dxil)
+    }
+
+    fn pixel_test<T>(
+        words: &[u32],
+        wave64: bool,
+        layout: Vec<RootParam>,
+        emit: impl FnOnce(&super::Parts) -> T,
+    ) -> T {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64,
+            vgprs: 8,
+            layout,
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        emit(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    }
+
+    #[test]
+    fn wave32_pixel_lane_number_stays_in_the_console_wave() {
+        // A pixel program cannot declare its wave size, and the host may run a
+        // wave32 one in waves of 64 lanes (RADV; AMD on Windows). Its lane's own
+        // number, `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so
+        // the host lane is masked with 31 (`m31`) before the `below >= 32` check.
+        // Without it lanes 32 to 63 all get 32, and glass dithering shows bands.
+        let (lo32, lo64) = (
+            emit_lane_number_ps(false, true, false),
+            emit_lane_number_ps(true, true, false),
+        );
+        assert_ne!(lo32, lo64, "low half must differ between wave32 and wave64");
+        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
+        // Masking the lane to 0..31 adds an `and` compared to wave64 (where only
+        // the shift amount `below` is masked).
+        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        let (hi32, hi64) = (ands(false, false, true), ands(true, false, true));
+        assert_eq!(hi32, hi64 + 1, "`and`s, high half: wave32 {hi32}, wave64 {hi64}");
+        // The pair, low half then high half added to it, differs between wave32
+        // and wave64 because wave32 masks the host lane before both checks.
+        let (pair32, pair64) = (
+            emit_lane_number_ps(false, true, true),
+            emit_lane_number_ps(true, true, true),
+        );
+        assert_ne!(pair32, pair64, "pair must differ between wave32 and wave64");
+    }
+
+    /// The integer constants of the emitted module (CONSTANTS_BLOCK `CST_CODE_INTEGER`
+    /// records, signed VBR), as their low 32 bits.
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+            }
+        });
+        ks
+    }
+
+    #[test]
+    fn a_16_bit_integer_operand_reads_an_inline_float_as_its_f32_bits() {
+        // An inline float constant of a 16-bit integer instruction is the f32's bits, as
+        // for packed integer instructions (LLVM's `getInlineEncodingV216`); only f16
+        // instructions see the f16 value. `v_add_nc_u16 v0, 1.0, 0` adds 0x0000, the low
+        // half of 0x3F800000, and with op_sel[0] the high half, 0x3F80. It used to add
+        // the f16 1.0 (0x3C00), and 0 with op_sel.
+        const V_ADD_NC_U16: u16 = 0x303;
+        const ONE: u16 = 242;
+        let low = dxil_int_constants(&emit_image_load_cs(&vop3(V_ADD_NC_U16, 0, ONE, 128, 0)));
+        assert!(!low.contains(&0x3C00), "low half of 1.0: {low:x?}");
+        let [lo, hi] = vop3(V_ADD_NC_U16, 0, ONE, 128, 0);
+        let high = dxil_int_constants(&emit_image_load_cs(&[lo | 1 << 11, hi]));
+        assert!(high.contains(&0x3F80), "high half of 1.0: {high:x?}");
+    }
+
+    #[test]
+    fn a_cvt_of_a_16_bit_integer_reads_an_inline_float_as_its_f32_bits() {
+        // The `v_cvt_f16_u16` / `v_cvt_f16_i16` branch reads its source through
+        // `half_int_src`, separately from the shared 16-bit arithmetic path
+        // above: an inline 1.0 is the f32's bits (0x3F800000, whose low half
+        // is 0), not the f16 1.0 (0x3C00) it used to convert.
+        const V_CVT_F16_U16: u16 = 0x050;
+        const V_CVT_F16_I16: u16 = 0x051;
+        const ONE: u16 = 242;
+        for op in [V_CVT_F16_U16, V_CVT_F16_I16] {
+            let ks = dxil_int_constants(&emit_image_load_cs(&[vop1(op, 0, ONE)]));
+            assert!(ks.contains(&0x3F80_0000), "op {op:#x}: {ks:x?}");
+            assert!(!ks.contains(&0x3C00), "op {op:#x}: {ks:x?}");
+        }
     }
 
     #[test]

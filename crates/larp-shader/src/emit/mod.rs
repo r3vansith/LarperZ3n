@@ -404,6 +404,15 @@ pub fn counter_turns_enabled() -> bool {
     *ON.get_or_init(|| parse_bool_env("LARP_COUNTER_TURNS").unwrap_or(true))
 }
 
+/// `LARP_SHADER_NONUNIFORM_HELPER` (default ON; `0`/`off`/`false`/`no` disables; ported from
+/// `darner` `f5456b632` / PR #1118): marks pixel-shader heap handles whose descriptor address
+/// derives from a first-lane read that helper lanes keep their own value of as
+/// `NonUniformResourceIndex` so AMD compilers do not scalarise them to a single lane.
+pub fn nonuniform_helper_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_SHADER_NONUNIFORM_HELPER").unwrap_or(true))
+}
+
 /// Pass bit in [`shader_opt`] enabling LLVM/DXIL Fast-FP flags and non-strict `FMad`
 /// contraction (bit 10, cleanly above `bitcode::opt::ALL = 1023`).
 pub(crate) const FAST_FP: u32 = 1024;
