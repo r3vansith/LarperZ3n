@@ -273,4 +273,10 @@
     (0xc078_2359_1d4c_66c0, Rule::LanePairs),
     (0x41aa_4d3d_5109_4531, Rule::LanePairs),
     (0x8149_6061_1204_0c03, Rule::LanePairs),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint, glass, glossy surfaces). Run stripped on a host of 32-lane waves,
+    // their masks came out in 4x4 stair-steps / reflection artifacts. Run as the console runs
+    // them (frontier 96e6ddc, larp PR #4059; via vodka-rdna 0a516e639).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

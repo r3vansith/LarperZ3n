@@ -52,9 +52,15 @@
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
     0xdd411d22d78b3625, // CS_GenerateRayBins
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder
+    0x06cf47dbd76827cd, // CS_Emit_Static_Sphere (origin/main)
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo (#3531 / #2404)
+    0xbad01f53f53248e5, // plane-shot LDS fault (#3531 / #2410)
+    // TemporalResolve1_Alpha and CS_CalcRTClassificationListCounts (larp PR #4059; vodka-rdna 0a516e639).
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
 ]
