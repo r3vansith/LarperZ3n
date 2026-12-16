@@ -470,6 +470,43 @@ impl Readers {
 /// which differ only in what the attempts before found (`bad`, `ask`, `together`, `wavewise`),
 /// so made once and borrowed by each (each field is the [`Lower`] field of its name). A program
 /// that needs many attempts spent a large part of its lowering building these again for each.
+/// DXIL signature element for each hardware color export. The full-width
+/// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
+/// Decide for the whole program: a compact slot can itself be a valid row.
+///
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
+/// subset of its enabled rows keeps the direct mapping. (larp #3260, #3259)
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
+}
+
 struct Fixed<'a> {
     phi_at: HashMap<Value, (usize, usize)>,
     readers: Readers,
@@ -477,6 +514,8 @@ struct Fixed<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    /// DXIL output element per hardware color export slot ([`color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     def_block: HashMap<Value, usize>,
     round16: Vec<Option<u8>>,
@@ -512,6 +551,7 @@ impl<'a> Fixed<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -816,6 +856,7 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
+    color_outputs: [Option<usize>; 8],
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -3697,6 +3738,7 @@ impl<'a> Lower<'a> {
             mesh_counts: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
+            color_outputs: fixed.color_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -9692,6 +9734,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            if super::by_hash::current_lowering().bounded_scalar_reads && !matches!(addr, V::Const(_)) {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -17294,10 +17339,10 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -18548,6 +18593,77 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
     let t = ma as i32;
     rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+#[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask,
+            patches: vec![],
+        };
+        let output = |kind, row: Option<u32>| SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let outputs: Vec<_> = std::iter::once(output(17, None))
+            .chain(rows.iter().map(|&row| output(16, Some(row))))
+            .collect();
+        let exports: Vec<_> = slots
+            .iter()
+            .copied()
+            .map(Target::Color)
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export { site: (0, 0), target, values: [None; 4], compressed: false, done: false })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn compact_and_direct_exports_for_every_target_mask() {
+        for mask in 0u16..256 {
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let channels = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let count = rows.len();
+            let dense: Vec<_> = (0..count as u8).rev().collect();
+            let direct: Vec<_> = rows.iter().map(|&row| row as u8).collect();
+            let compact_routes = routes(&rows, channels, &dense);
+            let direct_routes = routes(&rows, channels, &direct);
+            for (n, &row) in rows.iter().rev().enumerate() {
+                assert_eq!(compact_routes[n], Some(count - n), "compact {mask:#x}");
+                assert_eq!(direct_routes[row as usize], Some(count - n), "direct {mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_exports_keep_direct_rows() {
+        let rows = [0, 2, 4];
+        for (mask, slots) in [(0xf0f0f, &[0, 2][..]), (0xf000f0f, &[0, 1, 2])] {
+            let map = routes(&rows, mask, slots);
+            assert_eq!(map, [Some(1), None, Some(2), None, Some(3), None, None, None]);
+        }
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn repeated_exports_and_declared_but_disabled_rows() {
+        let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
 }
 
 #[cfg(test)]
