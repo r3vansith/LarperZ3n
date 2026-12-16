@@ -36,7 +36,7 @@ const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 /// Frames a G-buffer seen stays good for the upscaling (its targets are the
 /// same textures from frame to frame; this drops a set the title stopped
 /// binding: a menu, a load).
-pub(crate) const FRESH_FRAMES: u64 = 8;
+pub(crate) const FRESH_FRAMES: u64 = 12;
 
 /// Whether a render target set (eight colour formats, then depth's) is the
 /// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in

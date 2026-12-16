@@ -265,4 +265,12 @@
     // artifacts on AMD RDNA.
     (0x2620_6188_6907_2a85, Rule::WaveWide),
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // Shadow-mask Poisson-disc denoisers (2), entity fire classification, and liquid trail
+    // decal ray pre-pass (ported from `ravana` `64bf5cda1` / `a4bb1436f`): their per-lane
+    // loops read other lanes in closing blocks where two 32-lane waves cannot meet; in
+    // LanePairs each loop runs with its full 64-lane console wave with no barrier.
+    (0xb1eb_5db3_61c1_0621, Rule::LanePairs),
+    (0xc078_2359_1d4c_66c0, Rule::LanePairs),
+    (0x41aa_4d3d_5109_4531, Rule::LanePairs),
+    (0x8149_6061_1204_0c03, Rule::LanePairs),
 ]

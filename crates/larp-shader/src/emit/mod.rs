@@ -371,12 +371,37 @@ pub use bitcode::opt::guarded::{
     wave_fast_skip_enabled,
 };
 
-/// `LARP_SELECTIVE_SKIPS` (default ON; `0`/`off`/`false`/`no` disables):
+/// `LARP_SELECTIVE_SKIPS` (default OFF; `1`/`on`/`true`/`yes` enables; ported from
+/// `ravana` `955c9ae95` to prevent RT foliage/water light flashing across 156 compute shaders):
 /// Strips only the `s_cbranch_execz` skips enclosing offsets that blocked lowering,
 /// leaving unrelated per-lane skips intact so inactive waves skip dead work.
 pub fn selective_skips_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_env("LARP_SELECTIVE_SKIPS").unwrap_or(true))
+    *ON.get_or_init(|| parse_bool_env("LARP_SELECTIVE_SKIPS").unwrap_or(false))
+}
+
+/// `LARP_LANE_LOOPS` (default ON; `0`/`off`/`false`/`no` disables; ported from `ravana`
+/// `64bf5cda1`/`a4bb1436f`): counts the closing block of a loop each lane leaves on its
+/// own as non-all-lane so two 32-lane host waves never meet or swap stale values there.
+pub fn lane_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_LANE_LOOPS").unwrap_or(true))
+}
+
+/// `LARP_LDS_WAVE_FENCE` (default ON; `0`/`off`/`false`/`no` disables; ported from `ravana`
+/// `b39e2c89a`): inserts a group-shared memory fence (`dx.op.barrier(8)`, no thread wait)
+/// before ordered LDS accesses in compute shaders whose console wave runs as one host wave.
+pub fn lds_wave_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_LDS_WAVE_FENCE").unwrap_or(true))
+}
+
+/// `LARP_COUNTER_TURNS` (default ON; `0`/`off`/`false`/`no` disables; ported from `ravana`
+/// `d63ebc55f`): serializes the two 32-lane halves of a single-wave group at LDS atomic
+/// counters (`ds_add_rtn_u32` / `ds_sub_rtn_u32`) when a shader uses 2+ counters.
+pub fn counter_turns_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env("LARP_COUNTER_TURNS").unwrap_or(true))
 }
 
 /// Pass bit in [`shader_opt`] enabling LLVM/DXIL Fast-FP flags and non-strict `FMad`

@@ -8,6 +8,113 @@ use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::structure::{Bool, LaneExit, Structured};
 
+/// What an LDS access does for intra-wave fence ordering (`ravana` `b39e2c89a`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaveLdsKind {
+    Read,
+    Write,
+    Atomic,
+}
+
+fn wave_lds_kind(inst: &Inst) -> Option<WaveLdsKind> {
+    let name = inst.name();
+    let Fields::Ds { gds, .. } = inst.fields else {
+        return None;
+    };
+    if gds || name.starts_with("ds_swizzle") || name.contains("permute") {
+        return None;
+    }
+    Some(if name.starts_with("ds_read") {
+        WaveLdsKind::Read
+    } else if name.starts_with("ds_write") {
+        WaveLdsKind::Write
+    } else {
+        WaveLdsKind::Atomic
+    })
+}
+
+/// LDS accesses of a compute shader whose console wave runs as one host wave that need a
+/// group-shared memory fence (`dx.op.barrier(8)`, no thread wait) before them (`ravana`
+/// `b39e2c89a` `wave_ordered`): cuts the program at `s_barrier` into pieces and fences any
+/// read/atomic with a plain write near it, any write with another access near it or in a
+/// self-reaching cycle, and any read with an atomic near it.
+pub(super) fn wave_ordered_lds(p: &Program, st: &Structured) -> HashSet<(usize, usize)> {
+    if st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return HashSet::new();
+    }
+    let n = p.blocks.len().min(st.exits.len());
+    let mut first = Vec::with_capacity(n);
+    let mut count = 0usize;
+    for blk in p.blocks.iter().take(n) {
+        first.push(count);
+        count += 1 + blk.insts.iter().filter(|i| i.name() == "s_barrier").count();
+    }
+    let mut next = vec![Vec::new(); count];
+    let mut prev = vec![Vec::new(); count];
+    let mut accesses: Vec<Vec<((usize, usize), WaveLdsKind)>> = vec![Vec::new(); count];
+    for (b, blk) in p.blocks.iter().enumerate().take(n) {
+        let mut piece = first[b];
+        for (idx, inst) in blk.insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                piece += 1;
+            } else if let Some(kind) = wave_lds_kind(inst) {
+                accesses[piece].push(((b, idx), kind));
+            }
+        }
+        let succs: &[usize] = match st.exits[b] {
+            LaneExit::Jump(t) => &[t],
+            LaneExit::Branch { taken, not_taken, .. } => &[taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => &[],
+        };
+        for &to in succs {
+            if let Some(&entry) = first.get(to)
+                && !next[piece].contains(&entry)
+            {
+                next[piece].push(entry);
+                prev[entry].push(piece);
+            }
+        }
+    }
+    let reached = |edges: &[Vec<usize>], start: usize| -> HashSet<usize> {
+        let mut seen = HashSet::new();
+        let mut pending = edges[start].clone();
+        while let Some(at) = pending.pop() {
+            if seen.insert(at) {
+                pending.extend(edges[at].iter().copied());
+            }
+        }
+        seen
+    };
+    let mut fenced = HashSet::new();
+    for (piece, held) in accesses.iter().enumerate() {
+        if held.is_empty() {
+            continue;
+        }
+        let forward = reached(&next, piece);
+        let backward = reached(&prev, piece);
+        let cycles = forward.contains(&piece);
+        let near: Vec<((usize, usize), WaveLdsKind)> = forward
+            .union(&backward)
+            .filter(|&&other| other != piece)
+            .chain(std::iter::once(&piece))
+            .flat_map(|&other| accesses[other].iter().copied())
+            .collect();
+        let write_near = near.iter().any(|&(_, k)| k == WaveLdsKind::Write);
+        let atomic_near = near.iter().any(|&(_, k)| k == WaveLdsKind::Atomic);
+        for &(site, kind) in held {
+            let needs_fence = match kind {
+                WaveLdsKind::Read => write_near || atomic_near,
+                WaveLdsKind::Atomic => write_near,
+                WaveLdsKind::Write => cycles || near.iter().any(|&(other, _)| other != site),
+            };
+            if needs_fence {
+                fenced.insert(site);
+            }
+        }
+    }
+    fenced
+}
+
 /// The LDS meetings of a split program left out (includes Wave32 same-constant full-word
 /// `ds_write` and identical returnless commutative atomic run coalescing when `w32_opt` is true).
 pub(super) fn lds_left_out(
@@ -429,5 +536,37 @@ mod tests {
         assert!(!uni_tainted.contains(&v1_val));
         assert!(uni_tainted.contains(&v2_val));
         assert!(lane_uniform(&p_uni, &st_uni, &all_false, &[], true).is_empty());
+
+        // wave_ordered_lds: unfenced ds_write + ds_read are both fenced; separated by s_barrier are not.
+        let wf_unfenced_words = [
+            0x7E00_0280u32, // v_mov_b32 v0, 0
+            0x7E02_0281,    // v_mov_b32 v1, 1
+            0xD834_0000,    // ds_write_b32 v0, v1
+            0x0000_0100,
+            0xD8D8_0000,    // ds_read_b32 v2, v0
+            0x0200_0000,
+            0xBF81_0000,    // s_endpgm
+        ];
+        let wf_code: Vec<u8> = wf_unfenced_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_wf = ir::build(&wf_code, true, 8).expect("ir::build wf");
+        let st_wf = structure::structure(&p_wf).expect("structure wf");
+        let fenced = super::wave_ordered_lds(&p_wf, &st_wf);
+        assert!(fenced.contains(&(0, 2)), "unfenced ds_write should be fenced");
+        assert!(fenced.contains(&(0, 3)), "unfenced ds_read should be fenced");
+
+        let wf_bar_words = [
+            0x7E00_0280u32, // v_mov_b32 v0, 0
+            0x7E02_0281,    // v_mov_b32 v1, 1
+            0xD834_0000,    // ds_write_b32 v0, v1
+            0x0000_0100,
+            0xBF8A_0000,    // s_barrier
+            0xD8D8_0000,    // ds_read_b32 v2, v0
+            0x0200_0000,
+            0xBF81_0000,    // s_endpgm
+        ];
+        let wf_bar_code: Vec<u8> = wf_bar_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_wfb = ir::build(&wf_bar_code, true, 8).expect("ir::build wfb");
+        let st_wfb = structure::structure(&p_wfb).expect("structure wfb");
+        assert!(super::wave_ordered_lds(&p_wfb, &st_wfb).is_empty(), "barrier-separated LDS needs no wave fence");
     }
 }

@@ -762,6 +762,12 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Compute shader whose console wave runs as one host wave (`!split_lds`): LDS sites
+    /// needing a group-shared memory fence (`SHARED_FENCE`, no thread wait) before them.
+    wave_fenced: HashSet<(usize, usize)>,
+    /// Single-wave split compute shader (`split_lds && group <= 64`) with 2+ LDS return
+    /// counters (`ds_add_rtn_u32` / `ds_sub_rtn_u32`): halves take turns (lower first).
+    counter_turns: bool,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1128,6 +1134,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         }
     }
     let own = CONSOLE_BRANCHES.get();
+    let loop_own = own || (!every && super::lane_loops_enabled());
     let mut regions = Vec::with_capacity(branches.len());
     let mut stack: Vec<usize> = Vec::new();
     for d in branches {
@@ -1139,7 +1146,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         stack.extend_from_slice(&ds[..dcnt as usize]);
         let d_row = d * words;
         while let Some(b) = stack.pop() {
-            if seen[b] || !(own && b == d) && (pdom[d_row + b / 64] >> (b % 64)) & 1 == 1 {
+            if seen[b] || !(loop_own && b == d) && (pdom[d_row + b / 64] >> (b % 64)) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
@@ -2167,6 +2174,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
+/// Group-shared memory fence without thread-group sync wait (`ravana` `b39e2c89a`).
+const SHARED_FENCE: u32 = 8;
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
@@ -3576,6 +3585,31 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let wave_fenced = if x.native.stage == HwStage::Cs
+            && !split_lds
+            && s.lds_dwords > 0
+            && super::lds_wave_fence_enabled()
+        {
+            w32_barrier::wave_ordered_lds(p, x.st)
+        } else {
+            HashSet::new()
+        };
+        let counter_turns = if split_lds
+            && super::counter_turns_enabled()
+            && matches!(&x.native.io, StageIo::Cs(cs) if cs.threads[0] * cs.threads[1] * cs.threads[2] <= 64)
+        {
+            p.blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| {
+                    matches!(inst.fields, Fields::Ds { gds: false, .. })
+                        && matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32")
+                })
+                .count()
+                >= 2
+        } else {
+            false
+        };
         Lower {
             s,
             x,
@@ -3633,6 +3667,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            wave_fenced,
+            counter_turns,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -8452,17 +8488,61 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let at = self.begin_guarded(guard);
-        let r = match rmw {
-            Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
-            Some(op) => self.s.m.atomic(self.cur, op, p, v0),
-            // Compare with data0, store data1.
-            None => self
-                .s
-                .m
-                .cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
+        let turn_halves = self.counter_turns
+            && matches!(name, "ds_add_rtn_u32" | "ds_sub_rtn_u32")
+            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        let r = if turn_halves {
+            let half = if self.console_lanes {
+                let ct = self.console_thread();
+                let k32 = self.s.m.i32(32);
+                self.s.m.bin(self.cur, Bin::And, ct, k32)
+            } else {
+                let i32t = self.s.t.i32;
+                let flat = self.s.op(self.cur, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let first = self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+                self.s.flags |= flags::WAVE_OPS;
+                let k32 = self.s.m.i32(32);
+                self.s.m.bin(self.cur, Bin::And, first, k32)
+            };
+            let zero = self.s.m.i32(0);
+            let lower = self.s.m.cmp(self.cur, pred::EQ, half, zero);
+            let upper = self.s.m.cmp(self.cur, pred::NE, half, zero);
+            let first_guard = match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, lower)),
+                None => Some(lower),
+            };
+            let at1 = self.begin_guarded(first_guard);
+            let r1 = match rmw {
+                Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
+                Some(op) => self.s.m.atomic(self.cur, op, p, v0),
+                None => self.s.m.cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
+            };
+            let lower_old = self.end_guarded(at1, &[(r1, outside)])[0];
+            self.group_sync(self.cur);
+            let second_guard = match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, upper)),
+                None => Some(upper),
+            };
+            let at2 = self.begin_guarded(second_guard);
+            let r2 = match rmw {
+                Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
+                Some(op) => self.s.m.atomic(self.cur, op, p, v0),
+                None => self.s.m.cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
+            };
+            self.end_guarded(at2, &[(r2, lower_old)])[0]
+        } else {
+            let at = self.begin_guarded(guard);
+            let r = match rmw {
+                Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
+                Some(op) => self.s.m.atomic(self.cur, op, p, v0),
+                // Compare with data0, store data1.
+                None => self
+                    .s
+                    .m
+                    .cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
+            };
+            self.end_guarded(at, &[(r, outside)])[0]
         };
-        let r = self.end_guarded(at, &[(r, outside)])[0];
         if let Some(reg) = dst_reg {
             self.write(inst, Reg::V(reg), r, None);
         }
@@ -8634,7 +8714,8 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let wave_fence = !lds_barrier && self.wave_fenced.contains(&(b, i));
+        if live.is_none() || lds_barrier || wave_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -8642,6 +8723,11 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if wave_fence {
+            // intra-wave LDS ordering fence without thread-group sync wait (`ravana` `b39e2c89a`)
+            let mode = self.s.m.i32(SHARED_FENCE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
