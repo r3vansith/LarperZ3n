@@ -181,3 +181,21 @@ Variables added or tuned specifically in **LarperZ3n** (Windows 11, AMD RDNA 4 /
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `1` (launcher) | Enables the breakable-glass prepass shader on RDNA 4 (`cad3ecfdcdcf2a7d`). |
 | `LARP_NATIVE_WAVE64` | shader list / auto | auto (includes 4 hair shadow shaders) | Runs specific shaders in native Wave64 on Wave32-default RDNA hosts to fix blocky hair/fur shadows. |
 | `LARP_SHADER_D2` / `LARP_VODKA_PASSES` / `LARP_WAVE_FAST_SKIP` | `0`, `1` | `1` | Controls D2 lifting, AMD-safe DXIL passes, and `WaveActiveAnyTrue` cone-gating (`opt/guarded.rs`). |
+| `LARP_DETILE_POOL` | `0`, `1` | `1` | Ola 15A: keeps a dedicated worker pool for mip detiling to prevent streaming hitches. |
+| `LARP_HEAP_RELEASE_THREAD` | `0`, `1` | `1` | Ola 15A: offloads descriptor-heap release work onto a background thread. |
+| `LARP_REFUSAL_PARK` | `0`, `1` | `1` | Ola 15A: parks refused pipeline/resource waits cleanly instead of hot-spinning. |
+| `LARP_DSTORAGE_BURST` | `0`, `1` | `1` | Ola 15C: enables +2 `BELOW_NORMAL` overflow DirectStorage burst workers with isolated `Condvar`. |
+| `LARP_DSTORAGE_STORE_BATCH` | `0`, `1` | `1` | Ola 15A: batches DirectStorage decoded-cache store operations. |
+| `LARP_DSTORAGE_CACHE_GB` | `<GiB>` | `4` (launcher) | Caps the decoded DirectStorage NVMe cache size in GiB. |
+| `LARP_LANE_LOOPS` | `0`, `1` | `1` | Ola 15B.2 (`ravana`): marks per-lane loop exits as non-all-lane and adds 4 RT denoiser/decal shaders to `Rule::LanePairs`. Part of the shader cache key. |
+| `LARP_LDS_WAVE_FENCE` | `0`, `1` | `1` | Ola 15B.2 (`ravana`): inserts `SHARED_FENCE` (`dx.op.barrier(8)`) before ordered LDS accesses in single-wave compute shaders. Part of the shader cache key. |
+| `LARP_COUNTER_TURNS` | `0`, `1` | `1` | Ola 15B.2 (`ravana`): serializes low half (`lane < 32`) before high half on LDS atomic counters in single-wave groups with 2+ counters. Part of the shader cache key. |
+| `LARP_SELECTIVE_SKIPS` | `0`, `1` | `0` (opt-in) | Ola 15B.2 (`ravana`): strips selective early-out skips. Default OFF to prevent RT foliage/water lighting flicker (opt-in via `-SelectiveSkips`). Part of the shader cache key. |
+| `LARP_RR_BEFORE_TRANSPARENCY` | `0`, `1` | `1` | Ola 15B.1 (`darner`): captures `DLSSD.ColorBeforeTransparency` guide for Ray Reconstruction. |
+| `LARP_RR_DOF_GUIDE` | `0`, `1` | `1` | Ola 15B.1 (`darner`): captures `DLSSD.DepthOfFieldGuide` for Ray Reconstruction. |
+| `LARP_RR_SSS_GUIDE` | `0`, `1` | `1` | Ola 15B.1 (`darner`): captures `DLSSD.ScreenSpaceSubsurfaceScatteringGuide` for Ray Reconstruction. |
+| `LARP_RR_RESPONSIVITY` | `0`, `1` | `1` | Ola 15B.1 (`darner`): generates `DLSSD.ResponsivityMask` guide for Ray Reconstruction. |
+| `LARP_FOG_TILE_BOUNDS` | `0`, `1` | `1` | Bounds volumetric fog tile indexing to prevent out-of-range reads. Part of the shader cache key. |
+| `LARP_INTERP_HIGH_HALF` | `0`, `1` | `0` (opt-in) | Enables high-half 16-bit pixel interpolator lowering (`emit/interphigh`). Part of the shader cache key. |
+| `LARP_SHADER_NONUNIFORM_HELPER` | `0`, `1` | `1` | Ola 16A (`darner #1118`): marks pixel-shader descriptor heap handles derived from helper-lane-own addresses (`helper_reads_own`) as `NonUniformResourceIndex`. Part of the shader cache key. |
+
