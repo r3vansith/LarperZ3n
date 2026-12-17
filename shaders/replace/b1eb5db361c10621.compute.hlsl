@@ -1522,7 +1522,7 @@ void comp_main()
         _5309 = xch[_5305];
     }
     precise float _5347 = asfloat(_5309) + asfloat(_5303);
-    uint _5349 = _4913 ? asuint(_5347) : _4852;
+    uint _5349 = _4913 ? asuint(_5347 * (1.0f / 9.0f)) : _4852;
     precise float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
     uint _5377 = ((_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? asuint(sqrt(asfloat(_5349))) : _5303), 0.5f)) : _5303)) : _5303) << 2u) | ((_1102 ? ((3u < _5369) ? 3u : _5369) : _5349));

@@ -3059,6 +3059,7 @@ pub fn native_wave64_programs() -> Vec<u64> {
         0x1d44_a723_bdeb_bf27, // CS_ShadowRenderTiledMiscHairAlpha
         0xb4b0_4272_3270_7598, // CS_ShadowRenderTiledMiscHairPPPC
         0xabd7_a221_0689_8c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+        0x888a_f37a_584a_cf98, // RT local shadows (rt_local_shadows >= medium): ~54 ms -> ~0.36 ms on RDNA 4
     ];
     let host = if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) { AMD.to_vec() } else { Vec::new() };
     let value = std::env::var("LARP_NATIVE_WAVE64").unwrap_or_default();
