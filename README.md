@@ -14,7 +14,7 @@ An AMD RDNA 4 & Zen 3-tuned fork of [`larpcity/larp`](https://github.com/larpcit
 
 ## Quick Start (Recommended)
 
-1. Download the latest release (**`v0.4.0`** on GitHub Releases; local milestone **`larperz3n-v0.5.0`** on `larperzen-v0.1.1-alpha` with Ola 15–16, plus **Ola 17A/17B & Fase 2 RT Shadows** active on `feat/ola17-zen3-cpu-rt-water`):
+1. Download the latest release (**`v0.4.0`** on GitHub Releases; local milestone **`v0.6.0`** consolidated on `larperzen-v0.1.1-alpha` with Ola 15–17 + Fase 2 RT Shadows):
    - **`larperzen-x86-64-v3.exe`** — Universal modern x86-64 build (AVX2 / BMI2 — Intel Haswell+ / AMD Zen+).
    - **`larperzen-znver3.exe`** — Native Zen 3 build (`-C target-cpu=znver3`, AMD Ryzen 5000+).
    - **`SHA256SUMS.txt`** — Verifiable checksums for all release binaries.
