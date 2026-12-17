@@ -1984,6 +1984,11 @@ impl Shadow {
         self.owned
     }
 
+    #[inline(always)]
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the

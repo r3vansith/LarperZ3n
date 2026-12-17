@@ -4235,6 +4235,25 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+/// Pre-partitioned snapshot of heap-picked buffer copies kept alive as a single
+/// `Arc` per list instead of cloning and inserting thousands of `Arc<Shadow>`
+/// entries into [`Deferred::copies_held`] every frame in `State::heap_pass`.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) struct HeldShadowBatch {
+    /// Owned copies (`Shadow::only_held()`) kept alive until list reset.
+    pub(crate) owned: Box<[std::sync::Arc<crate::shadow::Shadow>]>,
+    /// Pointer keys (`Arc::as_ptr(s) as usize`) for fast `Touch::held` union.
+    pub(crate) owned_keys: Box<[usize]>,
+    /// Non-owned copies that still need `Shadow::refresh`.
+    pub(crate) unowned: Box<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
+    /// Buffer objects of owned copies (scanned only when `bufobj::any_lock_open()`).
+    pub(crate) uploaded: Box<[std::sync::Arc<crate::bufobj::Object>]>,
+    /// Total distinct copies represented by this snapshot (for debug logs).
+    pub(crate) total_copies: usize,
+    /// Total bytes covered by all spans in this snapshot (for debug logs).
+    pub(crate) total_bytes: u64,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -4264,6 +4283,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Whole snapshots of owned heap copies kept alive with a single `Arc`
+    /// clone per pass ([`HostList::hold_shadow_batch`]).
+    held_batches: Vec<std::sync::Arc<HeldShadowBatch>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4368,6 +4390,7 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            held_batches,
             held,
             refreshed,
             textures,
@@ -4398,6 +4421,7 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        held_batches.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5131,6 +5155,12 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for batch in &deferred.held_batches {
+                    t.held.reserve(batch.owned_keys.len());
+                    for &key in batch.owned_keys.iter() {
+                        t.held.insert(key);
+                    }
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -12090,6 +12120,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_batches.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -12859,10 +12890,45 @@ impl HostList {
         first
     }
 
+    /// Holds an entire pre-partitioned [`HeldShadowBatch`] under a single lock
+    /// acquisition and checks open write locks only when `bufobj::any_lock_open()`.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn hold_shadow_batch(&self, batch: &std::sync::Arc<HeldShadowBatch>) {
+        let mut deferred = self.deferred();
+        if !batch.owned.is_empty()
+            && !deferred.held_batches.iter().any(|b| std::sync::Arc::ptr_eq(b, batch))
+        {
+            deferred.held_batches.push(std::sync::Arc::clone(batch));
+        }
+        if !batch.uploaded.is_empty() && crate::bufobj::any_lock_open() {
+            let objs = &batch.uploaded;
+            for i in 0..objs.len() {
+                #[cfg(target_arch = "x86_64")]
+                if i + 4 < objs.len() {
+                    // SAFETY: non-faulting hint on live `bufobj::Object`.
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            std::sync::Arc::as_ptr(&objs[i + 4]).cast::<i8>(),
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+                if objs[i].lock_open()
+                    && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, &objs[i]))
+                {
+                    deferred.open_uses.push(objs[i].clone());
+                }
+            }
+        }
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&key)
+            || deferred.held_batches.iter().any(|b| b.owned_keys.contains(&key))
     }
 
     /// Keeps `object` alive until the list is reset.

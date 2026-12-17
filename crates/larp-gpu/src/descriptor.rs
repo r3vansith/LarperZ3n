@@ -109,16 +109,18 @@ impl Heap {
     }
 
     /// The handle of descriptor `index` of this heap.
+    #[inline]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        let shift = increment_shift(self.desc.kind)?;
+        (index < self.desc.count).then(|| self.start + (u64::from(index) << shift))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -128,8 +130,9 @@ impl Heap {
     /// integers, floor((handle - start) / step) < count is
     /// handle - start < step * count. A run of handles from one that lies in
     /// the heap is so tested with no division.
+    #[inline]
     pub(crate) fn end(&self) -> u64 {
-        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+        increment_shift(self.desc.kind).map_or(self.start, |shift| self.start + (u64::from(self.desc.count) << shift))
     }
 }
 
@@ -394,8 +397,14 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline(always)]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5u32, 4, 7, 7].get(kind as usize).copied()
+}
+
+#[inline(always)]
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    increment_shift(kind).map(|s| 1u32 << s)
 }
 
 /// Device method.
@@ -686,8 +695,20 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Sets of a thread's 4-way [`SHAPE_NUMBERS`] tag cache (128 sets × 4 ways =
+/// 512 entries = 8 KiB, staying within Zen 3's 32 KiB L1D alongside hot stack
+/// and descriptor state instead of thrashing the whole L1D).
+const SHAPE_NUMBERS_SETS: usize = 1 << 7;
+
+#[derive(Clone, Copy)]
+struct ShapeTagSet {
+    hashes: [u64; 4],
+    numbers: [u32; 4], // shape_number + 1 (0 = empty)
+}
+
+impl ShapeTagSet {
+    const EMPTY: Self = Self { hashes: [0; 4], numbers: [0; 4] };
+}
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -706,23 +727,45 @@ pub(crate) fn shapes_line(frames: f64) {
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// 4-way set-associative MRU tag cache (8 KiB per recording thread) storing
+    /// `(hash, number + 1)` instead of full 120-byte `Shape` copies.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<ShapeTagSet>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
-/// only for a shape that has none yet.
+/// The number of `shape` ([`Views::shape`]): from the thread's own 4-way MRU
+/// tag cache where it is there, else from [`SHAPE_INDEX`], and under
+/// [`VIEWS`]' lock only for a shape that has none yet.
 fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            return None;
+        }
+        let s = &mut kept[set];
+        let n0 = s.numbers[0];
+        if n0 != 0 && s.hashes[0] == h {
+            let n = n0 - 1;
+            if shape_at(n as usize).is_some_and(|stored| *stored == shape) {
+                return Some(n);
+            }
+        }
+        for w in 1..4 {
+            let num_plus_one = s.numbers[w];
+            if num_plus_one != 0 && s.hashes[w] == h {
+                let n = num_plus_one - 1;
+                if shape_at(n as usize).is_some_and(|stored| *stored == shape) {
+                    s.hashes.copy_within(0..w, 1);
+                    s.numbers.copy_within(0..w, 1);
+                    s.hashes[0] = h;
+                    s.numbers[0] = num_plus_one;
+                    return Some(n);
+                }
+            }
+        }
+        None
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
@@ -743,9 +786,13 @@ fn shape_number(shape: Shape) -> Option<u32> {
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize(SHAPE_NUMBERS_SETS, ShapeTagSet::EMPTY);
         }
-        kept[at] = Some((shape, n));
+        let s = &mut kept[set];
+        s.hashes.copy_within(0..3, 1);
+        s.numbers.copy_within(0..3, 1);
+        s.hashes[0] = h;
+        s.numbers[0] = n + 1;
     });
     Some(n)
 }
@@ -795,13 +842,10 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// Zeroes struct padding and unused union tail words in a placed view
-/// description so uninitialized stack bytes from the title do not create
-/// distinct [`Shape`] entries for identical views.
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    let used = if unordered {
-        match desc[1] {
+#[inline(always)]
+fn placed_desc_used_words(unordered: bool, dim: u32) -> usize {
+    if unordered {
+        match dim {
             1 => 9,  // Buffer (words 0..9; word 9 is tail padding)
             2 => 3,  // Texture1D
             3 => 5,  // Texture1DArray
@@ -811,7 +855,7 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
             _ => 10, // Unknown dimension: keep all 10 view words
         }
     } else {
-        match desc[1] {
+        match dim {
             1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
             2 => 7,  // Texture1D
             3 => 9,  // Texture1DArray
@@ -825,7 +869,16 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
             11 => 6, // RaytracingAccelerationStructure
             _ => 10, // Unknown dimension: keep all 10 view words
         }
-    };
+    }
+}
+
+/// Zeroes struct padding and unused union tail words in a placed view
+/// description so uninitialized stack bytes from the title do not create
+/// distinct [`Shape`] entries for identical views.
+#[cfg_attr(not(test), allow(dead_code))]
+fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    let used = placed_desc_used_words(unordered, desc[1]);
     out[..used].copy_from_slice(&desc[..used]);
     if !unordered {
         // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
@@ -840,10 +893,12 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
     let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    let used = placed_desc_used_words(unordered, desc[1]);
+    rest[..used].copy_from_slice(&desc[..used]);
+    if !unordered {
+        rest[3] = 0;
+    }
     (
         (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -1614,6 +1669,18 @@ pub(crate) fn named(handle: u64) -> Named {
         return Named::None(tag);
     }
     view_at(i, generation).map_or(Named::Ended, Named::View)
+}
+
+/// Non-faulting prefetch of the 32-byte view record at `handle`.
+#[inline(always)]
+pub(crate) fn prefetch_record(handle: u64) {
+    #[cfg(target_arch = "x86_64")]
+    if handle != 0 {
+        // SAFETY: `_mm_prefetch` is non-faulting on any address.
+        unsafe { std::arch::x86_64::_mm_prefetch(handle as *const i8, std::arch::x86_64::_MM_HINT_T0) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = handle;
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

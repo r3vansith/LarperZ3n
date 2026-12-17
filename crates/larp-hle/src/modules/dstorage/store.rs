@@ -1074,9 +1074,12 @@ impl Wanted<'_> {
         if !WRITING.load(Acquire) {
             return;
         }
+        let was_empty = queue.is_empty();
         queue.push_back(entry);
         drop(queue);
-        store.wake.notify_one();
+        if was_empty {
+            store.wake.notify_one();
+        }
     }
 
     /// The check's result: the stored bytes against a decode of the same

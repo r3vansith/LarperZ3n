@@ -1148,41 +1148,86 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
-/// The slot of the view record `r` names, if a kept view of the table
-/// answers for it or it carries the slot of a view of per-frame memory
-/// whose set still has it: one load each. (A bind whose list named the
-/// slot already names it so; the first use in a list asks [`take`].)
-pub(crate) fn quick(r: &Record) -> Option<Quick> {
-    match r.generation >> KIND_SHIFT {
+/// Internal source captured by [`quick_with_slot`] so a fallthrough to
+/// [`take_with_quick`] or [`find_with_quick`] skips recomputing `carried_entry`
+/// / `carried` splitmix and re-probing `TABLE` / `PLACED_TABLE`.
+#[derive(Clone, Copy)]
+enum QuickSource {
+    Table {
+        entry: &'static Entry,
+        key: u64,
+        generation: u32,
+        words: Option<u64>,
+    },
+    Carried(Carried),
+}
+
+/// [`Quick`] together with the already-verified table entry or carried slot
+/// that answered for the record.
+#[derive(Clone, Copy)]
+pub(crate) struct QuickSlot {
+    pub(crate) quick: Quick,
+    source: QuickSource,
+}
+
+/// [`quick`] plus the verified table entry or carried slot that answered,
+/// avoiding duplicate splitmix + table lookup when the caller falls through
+/// to [`take_with_quick`] or [`find_with_quick`].
+#[inline(always)]
+pub(crate) fn quick_with_slot(r: &Record) -> Option<QuickSlot> {
+    let kind = r.generation >> KIND_SHIFT;
+    match kind {
         0 => {
-            let key = entry_made(r.i)?.key.load(Acquire);
+            let entry = entry_made(r.i)?;
+            let key = entry.key.load(Acquire);
             let flags = (key >> 32) as u32;
-            answers(key, r.generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
+            answers(key, r.generation).then_some(QuickSlot {
+                quick: Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                },
+                source: QuickSource::Table { entry, key, generation: r.generation, words: None },
             })
         }
         PLACED | MIP => {
-            if r.generation >> KIND_SHIFT == PLACED
+            if kind == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(QuickSlot {
+                    quick: Quick { index: c.index, texture: false, carried: true },
+                    source: QuickSource::Carried(c),
+                });
             }
             let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
+            let entry = PLACED_TABLE.made(i)?;
+            let key = entry.key.load(Acquire);
             let flags = (key >> 32) as u32;
-            answers(key, generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            answers(key, generation).then_some(QuickSlot {
+                quick: Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                },
+                source: QuickSource::Table { entry, key, generation, words: Some(words) },
             })
         }
         _ => None,
     }
 }
 
+/// The slot of the view record `r` names, if a kept view of the table
+/// answers for it or it carries the slot of a view of per-frame memory
+/// whose set still has it: one load each. (A bind whose list named the
+/// slot already names it so; the first use in a list asks [`take`].)
+#[inline(always)]
+pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    quick_with_slot(r).map(|qs| qs.quick)
+}
+
 /// A slot carried in a record ([`carry`]).
+#[derive(Clone, Copy)]
 struct Carried {
     index: u32,
     slot: u32,
@@ -1391,6 +1436,52 @@ pub(crate) enum Got {
     /// A view the list makes itself: a constant buffer view (its memory is
     /// the draw's own), or a sampler.
     Other(View),
+}
+
+/// [`take`] reusing a [`QuickSlot`] already verified by [`quick_with_slot`].
+#[inline]
+pub(crate) fn take_with_quick(r: &Record, qs: Option<&QuickSlot>, live: &Live) -> Got {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    if let Some(qs) = qs {
+        match qs.source {
+            QuickSource::Table { entry, key, generation, words } => {
+                if let Some(kept) = kept_answering(entry, key, generation, words) {
+                    touch(&entry.used, now());
+                    return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                }
+            }
+            QuickSource::Carried(c) => {
+                if let Some(taken) = take_carried(&c) {
+                    return Got::Staged(taken);
+                }
+            }
+        }
+    }
+    take(r, live)
+}
+
+/// [`find`] reusing a [`QuickSlot`] already verified by [`quick_with_slot`].
+#[inline]
+pub(crate) fn find_with_quick(r: &Record, qs: Option<&QuickSlot>, live: &Live) -> Option<Taken> {
+    debug_assert!(live.serial() != 0, "a staged view found for a list not live");
+    if let Some(qs) = qs {
+        match qs.source {
+            QuickSource::Table { entry, key, generation, words } => {
+                if let Some(kept) = kept_answering(entry, key, generation, words) {
+                    if words.is_some() {
+                        touch(&entry.used, now());
+                    }
+                    return Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                }
+            }
+            QuickSource::Carried(c) => {
+                if let Some(taken) = take_carried(&c) {
+                    return Some(taken);
+                }
+            }
+        }
+    }
+    find(r, live)
 }
 
 /// The entry of a table's list for record `r` (no constant buffer view:

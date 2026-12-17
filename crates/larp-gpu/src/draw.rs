@@ -2516,6 +2516,8 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Pre-partitioned snapshot for non-diagnostics `heap_pass` execution.
+    published_batch: Option<std::sync::Arc<crate::host::HeldShadowBatch>>,
 }
 
 impl<T> Default for Picks<T> {
@@ -2535,6 +2537,7 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            published_batch: None,
         }
     }
 }
@@ -2727,15 +2730,15 @@ impl<T> Picks<T> {
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
-                    self.published = None;
+                    (self.published, self.published_batch) = (None, None);
                 } else {
                     if from_removed && *from == span.min_from {
                         span.min_from = *span.from.keys().next().unwrap();
-                        self.published = None;
+                        (self.published, self.published_batch) = (None, None);
                     }
                     if to_removed && *to == span.max_to {
                         span.max_to = *span.to.keys().next_back().unwrap();
-                        self.published = None;
+                        (self.published, self.published_batch) = (None, None);
                     }
                 }
                 self.views -= 1;
@@ -2769,11 +2772,11 @@ impl<T> Picks<T> {
                 *span.to.entry(*to).or_default() += 1;
                 if *from < span.min_from {
                     span.min_from = *from;
-                    self.published = None;
+                    (self.published, self.published_batch) = (None, None);
                 }
                 if *to > span.max_to {
                     span.max_to = *to;
-                    self.published = None;
+                    (self.published, self.published_batch) = (None, None);
                 }
             } else {
                 let mut from_map = std::collections::BTreeMap::new();
@@ -2784,7 +2787,7 @@ impl<T> Picks<T> {
                     key,
                     Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
                 );
-                self.published = None;
+                (self.published, self.published_batch) = (None, None);
             }
             self.views += 1;
         }
@@ -2824,6 +2827,7 @@ impl<T> Picks<T> {
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
     /// copy in `spans`, rebuilding only when a span was added, removed, or
     /// changed its outer endpoints.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
         let snapshot = self.published.get_or_insert_with(|| {
             let built: Vec<_> =
@@ -2848,6 +2852,44 @@ impl<T> Picks<T> {
             (Some(a), Some(b)) if (a.1, a.2) != (b.1, b.2) => Some(4),
             _ => None,
         }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl Picks<crate::shadow::Shadow> {
+    /// Returns a cached pre-partitioned snapshot of `spans` (rebuilt only when
+    /// a span is added, removed, or changes endpoints) so `State::heap_pass`
+    /// keeps all owned copies alive with one `Arc` clone and only touches
+    /// `bufobj::Object` entries when a write lock is actually open.
+    fn published_heap_batch(&mut self) -> std::sync::Arc<crate::host::HeldShadowBatch> {
+        let batch = self.published_batch.get_or_insert_with(|| {
+            let mut owned = Vec::with_capacity(self.spans.len());
+            let mut owned_keys = Vec::with_capacity(self.spans.len());
+            let mut unowned = Vec::new();
+            let mut uploaded = Vec::new();
+            let mut total_bytes = 0u64;
+            for span in self.spans.values() {
+                total_bytes = total_bytes.saturating_add(span.max_to.saturating_sub(span.min_from));
+                if span.shadow.only_held() {
+                    owned_keys.push(std::sync::Arc::as_ptr(&span.shadow) as usize);
+                    if let Some(obj) = span.shadow.uploaded_object() {
+                        uploaded.push(std::sync::Arc::clone(obj));
+                    }
+                    owned.push(std::sync::Arc::clone(&span.shadow));
+                } else {
+                    unowned.push((std::sync::Arc::clone(&span.shadow), span.min_from, span.max_to));
+                }
+            }
+            std::sync::Arc::new(crate::host::HeldShadowBatch {
+                owned: owned.into_boxed_slice(),
+                owned_keys: owned_keys.into_boxed_slice(),
+                unowned: unowned.into_boxed_slice(),
+                uploaded: uploaded.into_boxed_slice(),
+                total_copies: self.spans.len(),
+                total_bytes,
+            })
+        });
+        std::sync::Arc::clone(batch)
     }
 }
 
@@ -5335,24 +5377,36 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans = picks.published_spans();
-        // Refresh can defer work on the list. Let heap destruction acquire
-        // HEAP_PICKS independently of that work.
-        drop(kept);
-        // Memory that is not write-watched is copied whole by every refresh
-        // (and must be refreshed every frame so streamed geometry is never
-        // drawn from stale buffers). Each copy tracks its own monotonic
-        // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
-        // copy is refreshed at most once per strictly newer frame without
-        // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
+        #[cfg(not(feature = "diagnostics"))]
+        let (copies_count, total_bytes) = {
+            let batch_snap = picks.published_heap_batch();
+            // Refresh can defer work on the list. Let heap destruction acquire
+            // HEAP_PICKS independently of that work.
+            drop(kept);
+            list.hold_shadow_batch(&batch_snap);
+            for (shadow, from, to) in batch_snap.unowned.iter() {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
+            (batch_snap.total_copies, batch_snap.total_bytes)
+        };
+        #[cfg(feature = "diagnostics")]
+        let (copies_count, total_bytes) = {
+            let spans = picks.published_spans();
+            drop(kept);
+            for (shadow, from, to) in spans.iter() {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            }
+            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+            (spans.len(), bytes)
+        };
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(copies_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -5363,8 +5417,8 @@ impl State {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                copies = copies_count,
+                mb = total_bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -7948,7 +8002,14 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
-            for i in 0..built.entries.len() {
+            let n_entries = built.entries.len();
+            for i in 0..n_entries {
+                if i + 6 < n_entries {
+                    let next_k = built.entries[i + 6] & tablefill::INDEX;
+                    if title(next_k).is_some() {
+                        crate::descriptor::prefetch_record(handle(next_k));
+                    }
+                }
                 stats[0] += 1;
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -8198,8 +8259,15 @@ impl State {
         for at in 0..built.owing.len().min(reads.bits.len()) {
             let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
             while both != 0 {
-                work(self, built, at as u32 * 64 + both.trailing_zeros());
+                let k = at as u32 * 64 + both.trailing_zeros();
                 both &= both - 1;
+                if both != 0 {
+                    let next_k = at as u32 * 64 + both.trailing_zeros();
+                    if title(next_k).is_some() {
+                        crate::descriptor::prefetch_record(handle(next_k));
+                    }
+                }
+                work(self, built, k);
             }
         }
         for &k in reads.picks {
@@ -8297,17 +8365,18 @@ impl State {
             return Some(Lasts::List);
         }
         if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
+            && let Some(qs) = stage::quick_with_slot(&r)
+            && qs.quick.index == word
             && let Some(n) = stage::numbered(word)
         {
+            let q = qs.quick;
             if let Some(lasts) = self.seen.named_ready_opt(list, n, kind, q.texture).flatten() {
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, &r, !q.texture);
                 count_view(Sight::Repeat);
                 return Some(lasts);
             }
-            if let Some(taken) = stage::find(&r, &self.live)
+            if let Some(taken) = stage::find_with_quick(&r, Some(&qs), &self.live)
                 && taken.index() == word
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
@@ -8489,15 +8558,17 @@ impl State {
         }
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
-        if staged_here
-            && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
-            && let Some(ready) = self.seen.named_ready_opt(list, n, kind, q.texture)
+        let quick_slot = if staged_here { record.as_ref().and_then(stage::quick_with_slot) } else { None };
+        if let Some(qs) = quick_slot
+            && let Some(n) = stage::numbered(qs.quick.index)
+            && let Some(ready) = self.seen.named_ready_opt(list, n, kind, qs.quick.texture)
         {
+            let q = qs.quick;
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, r, read && !q.texture);
+                if let Some(r) = &record {
+                    self.repeat_checked(list, r, read && !q.texture);
+                }
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
                 count_view(Sight::Repeat);
                 count(staged_kind);
@@ -8525,7 +8596,7 @@ impl State {
             Some(View::Constant(address, size))
         } else {
             match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match stage::take_with_quick(&r, quick_slot.as_ref(), &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
