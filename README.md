@@ -14,7 +14,7 @@ An AMD RDNA 4 & Zen 3-tuned fork of [`larpcity/larp`](https://github.com/larpcit
 
 ## Quick Start (Recommended)
 
-1. Download the latest release (**`v0.4.0`** / internal milestone `v0.13.0`) from [**Releases**](https://github.com/r3vansith/LarperZ3n/releases/latest):
+1. Download the latest release (**`v0.4.0`** on GitHub Releases; local milestone **`v0.5.0`** consolidated on `larperzen-v0.1.1-alpha` with Ola 15 + Ola 16A/16B):
    - **`larperzen-x86-64-v3.exe`** — Universal modern x86-64 build (AVX2 / BMI2 — Intel Haswell+ / AMD Zen+).
    - **`larperzen-znver3.exe`** — Native Zen 3 build (`-C target-cpu=znver3`, AMD Ryzen 5000+).
    - **`SHA256SUMS.txt`** — Verifiable checksums for all release binaries.
@@ -58,7 +58,12 @@ Tested on **AMD Radeon RX 9060 XT 16 GB (RDNA 4 / `gfx1200`)** + **AMD Ryzen 5 5
 ### 3. Stability & Code Hygiene
 - **Race-free readbacks (`dlih 1.4.2`):** `upload_snapshot` seqlock with `Acquire`/`Release` ordering and `resend` flag in `copyback/readbacks.rs` and `shadow.rs`.
 - **Pipeline compile watchdog (`iceboerg 4.7.3`):** `HOLD_STUCK = 180s` guard in `pipeline/make.rs` plus `keep_display_on` during controller play.
-- **Verified build health:** `361/361` `larp-gpu`, `261/261` `larp-shader` translator, and `33/33` `larp-hle` unit tests passing with **0 compiler warnings across the entire workspace**.
+- **Wave32 AMD visual & shadow-acne fixes (`v0.5.0` / Ola 16):**
+  - `LARP_SHADER_NONUNIFORM_HELPER=1` (`darner #1118`): marks helper-lane-derived pixel heap handles as `NonUniformResourceIndex`.
+  - `#2257` (`v_mbcnt` `< 32` lane mask on 64-lane AMD waves — eliminates horizontal bands on restaurant/building glass), `#3641` (`_g16` / `ds_wrap_rtn_b32`), `#4916` (`half_int_src` inline float bits), and `LARP_D16_BIAS=1` (256× `DepthBias` scaling for 16-bit UNORM DSVs promoted to 24-bit on PC).
+- **Anti-stutter, VRAM, RT & Photo Mode (`v0.5.0` / Ola 16B):**
+  - Parallel heap-pass view helpers (`LARP_HEAP_PASS_HELPERS`, `heappass.rs`) + `32768` descriptor change log (eliminates weapon-draw stutter in gunfights), single-byte `Seen` table + 2-way 16 KiB L1D cache (`SeenCacheSet`), 60% VRAM warm-start preload ceiling, in-place TLAS `SwapShown` lifetime guard (`rt.rs`), 32 MiB DirectStorage thread-local scratch + `LARP_STREAMED_DISCARD`, and full-resolution Photo Mode PNGs (`XAppCaptureTakeScreenshot`).
+- **Verified build health (`v0.5.0`):** `370/370` `larp-gpu`, `250/250` `larp-shader`, and `214/214` `larp-hle` unit tests passing with **0 compiler warnings across the workspace** (`31.7 FPS` base median, `6.1 ms` prep, `11.75 GB` peak VRAM, `0` `eWarnOutOfVRAM` on RX 9060 XT + Ryzen 5 5600).
 
 ---
 
