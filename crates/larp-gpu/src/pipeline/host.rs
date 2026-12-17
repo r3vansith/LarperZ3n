@@ -34,6 +34,7 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    dsv_was_d16: bool,
     samples: DXGI_SAMPLE_DESC,
 }
 
@@ -85,6 +86,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            dsv_was_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -152,7 +154,33 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// `LARP_D16_BIAS=0` hands the host the console's 16-bit depth bias unscaled,
+/// as before (on by default; adapted from `victory-bogdy v2.4.0`).
+fn d16_bias_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_D16_BIAS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A title's constant depth bias as the host takes it. On a UNORM depth
+/// buffer D3D12 applies `DepthBias * 2^-bits`: the console's 16-bit depth
+/// (formats 118..=120) has a 24-bit stand-in on the host, where its bias
+/// would be 2^8 times too small (shadow acne), so it is scaled by 256.
+fn scale_depth_bias(bias: i32, dsv_was_d16: bool) -> i32 {
+    if dsv_was_d16 {
+        bias.saturating_mul(256)
+    } else {
+        bias
+    }
+}
+
 impl GraphicsState {
+    /// The title's rasterizer state as the host takes it ([`scale_depth_bias`]).
+    fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        D3D12_RASTERIZER_DESC {
+            DepthBias: scale_depth_bias(self.rasterizer.DepthBias, self.dsv_was_d16),
+            ..self.rasterizer
+        }
+    }
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -227,6 +255,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.dsv_was_d16 = matches!(f, 118..=120) && d16_bias_fix();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -255,8 +284,9 @@ impl GraphicsState {
         } else {
             ""
         };
+        let d16 = if self.dsv_was_d16 { " d16" } else { "" };
         format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            "{:?} {} {:?} {:?}{bounds}{d16} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
             self.rasterizer,
@@ -1344,7 +1374,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -1645,7 +1675,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1664,7 +1694,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -2006,5 +2036,22 @@ mod root_sig_tests {
         let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
         assert!(res.is_ok(), "root signature serialization failed: {res:?}");
         assert!(blob.is_some());
+    }
+
+    #[test]
+    fn d16_depth_bias_scales_by_256() {
+        let mut state = GraphicsState::default();
+        state.rasterizer.DepthBias = 10;
+        assert!(!state.dsv_was_d16);
+        assert_eq!(state.host_rasterizer().DepthBias, 10);
+        for f in 118u32..=120 {
+            let mut buf = [0u8; 8];
+            buf[4..8].copy_from_slice(&f.to_le_bytes());
+            // SAFETY: 8-byte subobject buffer for kind 16 (depth format u32 at +4).
+            assert!(unsafe { state.read(16, buf.as_ptr()) });
+            assert!(state.dsv_was_d16, "format {f}");
+            assert_eq!(state.host_rasterizer().DepthBias, 2560);
+        }
+        assert_eq!(scale_depth_bias(i32::MAX, true), i32::MAX);
     }
 }

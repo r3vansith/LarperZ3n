@@ -79,8 +79,8 @@ const LOOK_EVERY: u64 = 256 << 20;
 /// index stays under ~73 MiB however small the stored results are. (At
 /// the measured ~72 KiB average a result, that is ~63 GiB of data.)
 const MAX_ENTRIES: usize = (1 << 20) / 8 * 7;
-/// Largest thread-local read/write scratch buffer retained between requests.
-const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+/// Largest thread-local read/write scratch buffer retained between requests (32 MiB).
+const SCRATCH_RETAIN_CAP: usize = 32 << 20;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Maximum entries drained and published per `index.bin` write & `store.index` write lock.

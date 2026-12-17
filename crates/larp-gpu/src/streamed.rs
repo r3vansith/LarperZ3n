@@ -151,9 +151,20 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+/// Whether [`give_up`] discards loaded textures' title pages back to the OS
+/// (`LARP_STREAMED_DISCARD`, default on; set `0` to avoid page-discard TLB
+/// shootdowns and re-faulting during DirectStorage streaming on 32 GiB+ hosts).
+fn discard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STREAMED_DISCARD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    if pages.is_empty() || !discard_enabled() {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
