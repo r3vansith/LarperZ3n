@@ -4419,7 +4419,7 @@ impl State {
                 unsafe { l.SetPipelineState(&p.pso) };
                 self.host_pipeline = pso_raw;
                 if self.seen_pso.insert(pso_raw) && list.keep_pipeline(&p.pso, &p.root) {
-                    list.used_pipeline(&p.name);
+                    list.used_pipeline(p.name);
                 }
             }
         }
@@ -4646,7 +4646,15 @@ impl State {
                 let _prof_ud = crate::drawprof::span(crate::drawprof::Bucket::BindUserData);
                 let mut values_buf = UserDataValues::take(dwords as usize, &mut self.scratch.values);
                 let values = values_buf.as_mut_slice();
-                for u in &t.host.user_data {
+                let mut made_offsets = [0u32; 16];
+                let mut made_mask = 0u16;
+                for &(slot, offset) in &made {
+                    if slot < 16 {
+                        made_offsets[usize::from(slot)] = offset;
+                        made_mask |= 1u16 << slot;
+                    }
+                }
+                for u in &stage.user_data_ops {
                     if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
                         values[u.index as usize] = promoted_srv_shifts;
                         continue;
@@ -4663,14 +4671,18 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = if u.root == RootType::Table {
-                        made.iter().find(|m| m.0 == u.slot)
+                    values[u.index as usize] = if u.root == RootType::Table {
+                        if u.slot < 16 && (made_mask & (1u16 << u.slot)) != 0 {
+                            made_offsets[usize::from(u.slot)]
+                        } else if u.slot >= 16
+                            && let Some(&(_, offset)) = made.iter().find(|m| m.0 == u.slot)
+                        {
+                            offset
+                        } else {
+                            self.user_value(compute, u.slot, u.root, u.dword)
+                        }
                     } else {
-                        None
-                    };
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        self.user_value(compute, u.slot, u.root, u.dword)
                     };
                 }
                 // SAFETY: an open list; `values_buf` covers the parameter.

@@ -365,6 +365,9 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// Copy of `t.host.user_data` kept directly on `Stage` so `State::bind`
+    /// avoids chasing `Stage -> Translated -> Vec` on every draw.
+    pub(crate) user_data_ops: Box<[larp_shader::emit::UserData]>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     /// Promoted static table CBVs: (table root parameter, table entry index, ours).
@@ -694,8 +697,9 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    /// Its shaders, for reports of slow submissions (leaked once per cached pipeline
+    /// so `HostList::used_pipeline` avoids heap allocations and `BTreeSet` balancing).
+    pub(crate) name: &'static str,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -841,6 +845,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: user_data[k],
+                user_data_ops: t.user_data.as_slice().into(),
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
@@ -1278,7 +1283,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: Box::leak(format!("{shaders:?}").into_boxed_str()),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1336,7 +1341,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: Box::leak(format!("{shaders:?}").into_boxed_str()),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1463,7 +1468,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: Box::leak(format!("{shaders:?}").into_boxed_str()),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

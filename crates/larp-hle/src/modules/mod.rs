@@ -11,6 +11,7 @@
 pub mod apu;
 pub mod audio;
 pub mod bink;
+pub mod crtmath;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -22,9 +23,11 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod qpc;
 pub mod speech;
 pub mod storage;
 pub mod theme;
+pub mod vcruntime;
 pub mod waits;
 pub mod xasync;
 pub mod xg;
@@ -46,6 +49,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
+        crtmath::module(),
         d3d12x::module(),
         audio::module(),
         dsp::module(),
@@ -57,6 +61,8 @@ pub(crate) fn all() -> Vec<HleModule> {
         lifecycle::module(),
         net::module(),
         placement::module(),
+        qpc::module(),
+        vcruntime::module(),
         waits::module(),
         xmem::module(),
         xsystem::module(),
