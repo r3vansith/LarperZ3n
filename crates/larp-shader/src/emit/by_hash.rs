@@ -420,8 +420,15 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        uint_buffer: matches!(
+            h,
+            0x9991e29feaa26e3e
+                | 0x67353810417f6c19
+                | 0x4e9b58cc637d9272
+                | 0xeae3498e6553afa8
+                | 0xb8f3f7979d6bbc50
+        )
+        .then_some((4, 480)),
     }
 }
 
@@ -751,6 +758,152 @@ mod sun_tile_pack_tests {
                 assert_eq!(packed.min(255), ((any << 4) | all) & 255);
                 assert_eq!(packed & 2, all & 2);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_atlas_tests {
+    use super::*;
+
+    #[test]
+    fn trace_shadow_rays_full_res_has_idle_lds_guard_and_unshifted_offsets() {
+        const FULL_RES: u64 = 0xeb9a057a81d18c42;
+        const FULL_RES_FNV: u64 = 0x40c3_10aa_bce1_82f4;
+        assert!(idle_lds_reads_of(FULL_RES));
+        let rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| r.fnv == FULL_RES_FNV)
+            .collect();
+        assert_eq!(rules.len(), 2);
+        // Both code.rs patches replace exact-length ranges before 0x631c / 0x6324,
+        // so the EXEC restore at 0x6318, v1=0 at 0x631c, and LDS[0] read at 0x6324
+        // remain at their exact offsets.
+        for r in rules {
+            assert_eq!(r.to - r.from, 4 * r.words.len());
+            assert!(r.to <= 0x631c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_classifier_tests {
+    use super::*;
+
+    struct Classifier {
+        hash: u64,
+        len: usize,
+        fnv: u64,
+        endpgm: usize,
+        wave_end: usize,
+        clear_done: usize,
+        sums_skip: usize,
+        counts: bool,
+    }
+
+    const CLASSIFIERS: [Classifier; 4] = [
+        Classifier {
+            hash: 0xeae3498e6553afa8,
+            len: 4864,
+            fnv: 0x42c4_d6d2_d42c_eca5,
+            endpgm: 0x1240,
+            wave_end: 0x138,
+            clear_done: 0xf30,
+            sums_skip: 0x1240,
+            counts: true,
+        },
+        Classifier {
+            hash: 0x67353810417f6c19,
+            len: 4800,
+            fnv: 0xf674_d57a_15df_1e2c,
+            endpgm: 0x1230,
+            wave_end: 0x138,
+            clear_done: 0xf20,
+            sums_skip: 0x1230,
+            counts: true,
+        },
+        Classifier {
+            hash: 0xb8f3f7979d6bbc50,
+            len: 4544,
+            fnv: 0xd906_e19b_df67_973c,
+            endpgm: 0x1110,
+            wave_end: 0x134,
+            clear_done: 0xf2c,
+            sums_skip: 0x1054,
+            counts: false,
+        },
+        Classifier {
+            hash: 0x4e9b58cc637d9272,
+            len: 4544,
+            fnv: 0x4fdb_e2f0_c8d3_ea21,
+            endpgm: 0x1100,
+            wave_end: 0x134,
+            clear_done: 0xf1c,
+            sums_skip: 0x1044,
+            counts: false,
+        },
+    ];
+
+    fn patched_text(c: &Classifier) -> Vec<(usize, String)> {
+        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), c.len / 4).flatten().collect();
+        code[c.endpgm..c.endpgm + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+        assert!(!rules.is_empty(), "{:016x}", c.hash);
+        for rule in rules {
+            assert!(rule.every_host, "{:016x}", c.hash);
+            assert!(rule.to <= c.endpgm && 4 * rule.words.len() <= rule.to - rule.from);
+            let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+            for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        crate::gfx10::decode(&code).unwrap().iter().map(|i| (i.offset, i.text(true))).collect()
+    }
+
+    fn has_run(text: &[(usize, String)], run: &[&str]) -> bool {
+        text.windows(run.len()).any(|w| w.iter().zip(run).all(|((_, t), want)| t == want))
+    }
+
+    #[test]
+    fn shadow_classifiers_read_tile_flags_through_u32_views() {
+        for c in &CLASSIFIERS {
+            assert_eq!(lowering_of(c.hash).uint_buffer, Some((4, 480)), "{:016x}", c.hash);
+        }
+        assert_eq!(lowering_of(0x6d7fe7745ab9c6d8).uint_buffer, None);
+    }
+
+    #[test]
+    fn shadow_classifier_thread_zero_is_chosen_from_every_lane_and_dead_waves_stay() {
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let at = |o: usize| text.iter().find(|(off, _)| *off == o).map(|(_, t)| t.as_str());
+            assert_eq!(at(c.wave_end), Some("s_nop 0x0000"), "{:016x}", c.hash);
+            let clear = format!("s_cbranch_execz label_{:04X}", c.clear_done);
+            let select = ["s_or_saveexec_b64 s[0:1], -1", "v_cmp_eq_u32 vcc, 0, v0", "s_mov_b64 exec, vcc", &clear];
+            assert!(has_run(&text, &select), "{:016x}", c.hash);
+            let sums = format!("s_cbranch_execz label_{:04X}", c.sums_skip);
+            let saved = if c.counts { "s_mov_b64 s[0:1], exec" } else { "s_mov_b64 s[4:5], exec" };
+            assert!(has_run(&text, &[saved, "s_mov_b64 exec, vcc", &sums]), "{:016x}", c.hash);
+            let masks = text.iter().filter(|(_, t)| t.contains("_saveexec_b64")).count();
+            assert_eq!(masks, 1, "{:016x}", c.hash);
+        }
+    }
+
+    #[test]
+    fn shadow_count_kernels_store_only_for_groups_with_a_live_lane() {
+        const FLAG: u32 = 784;
+        assert!((0..25u32).all(|c| (0..16u32).all(|w| c * 32 + w != FLAG)) && FLAG < 800);
+        assert_eq!((64 + 3072, 96 + 3040), (FLAG * 4, FLAG * 4));
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let end = format!("s_cbranch_execz label_{:04X}", c.endpgm);
+            let mark = text.iter().any(|(_, t)| t == "ds_write_b32 v4, v4 offset:3072")
+                && text.iter().any(|(_, t)| t == "v_mov_b32 v4, 64");
+            let gate = has_run(
+                &text,
+                &["ds_read_b32 v0, v1 offset:3040", "s_waitcnt lgkmcnt(0)", "v_cmpx_ne_u32 exec, 0, v0", &end],
+            );
+            assert_eq!((mark, gate), (c.counts, c.counts), "{:016x}", c.hash);
         }
     }
 }

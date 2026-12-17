@@ -154,11 +154,13 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
-/// `LARP_D16_BIAS=0` hands the host the console's 16-bit depth bias unscaled,
-/// as before (on by default; adapted from `victory-bogdy v2.4.0`).
+/// `LARP_D16_BIAS=1` scales the console's 16-bit depth bias by 256 for its 24-bit host
+/// stand-in (off by default: the scaling lifts shadows off thin geometry such as shutters and
+/// vehicles; adapted from `victory-bogdy v2.4.0`). The default hands the host the bias unscaled,
+/// as before.
 fn d16_bias_fix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_D16_BIAS").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| std::env::var("LARP_D16_BIAS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A title's constant depth bias as the host takes it. On a UNORM depth
@@ -2049,14 +2051,20 @@ mod root_sig_tests {
         state.rasterizer.DepthBias = 10;
         assert!(!state.dsv_was_d16);
         assert_eq!(state.host_rasterizer().DepthBias, 10);
+        let expected_d16 = d16_bias_fix();
         for f in 118u32..=120 {
             let mut buf = [0u8; 8];
             buf[4..8].copy_from_slice(&f.to_le_bytes());
             // SAFETY: 8-byte subobject buffer for kind 16 (depth format u32 at +4).
             assert!(unsafe { state.read(16, buf.as_ptr()) });
-            assert!(state.dsv_was_d16, "format {f}");
-            assert_eq!(state.host_rasterizer().DepthBias, 2560);
+            assert_eq!(state.dsv_was_d16, expected_d16, "format {f}");
+            assert_eq!(
+                state.host_rasterizer().DepthBias,
+                if expected_d16 { 2560 } else { 10 }
+            );
         }
+        assert_eq!(scale_depth_bias(10, false), 10);
+        assert_eq!(scale_depth_bias(10, true), 2560);
         assert_eq!(scale_depth_bias(i32::MAX, true), i32::MAX);
     }
 }
