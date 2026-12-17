@@ -398,6 +398,20 @@ fn keep_drawn_pipelines_enabled() -> bool {
     })
 }
 
+/// The card's use, in tenths of its budget, past which no more drawn/quad
+/// pipelines are kept resident at startup: the rest load on demand.
+/// Ported from `vodka-rdna` `f48ed0690`.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// Whether the card's `(budget, used)` leaves room to keep another
+/// preloaded pipeline ([`PRELOAD_CARD_TENTHS`]). With no figures, it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        None => true,
+    }
+}
+
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
@@ -417,6 +431,20 @@ fn refresh_drawn_commit_guard() {
                 headroom_mib = commit.headroom() >> 20,
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
                 "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+            );
+        }
+        return;
+    }
+    let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+    if !card_allows_preload(card) {
+        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+            let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+            tracing::info!(
+                card_used_mb = used_mb,
+                card_budget_mb = budget_mb,
+                ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
             );
         }
     }

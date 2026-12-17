@@ -15275,7 +15275,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let shot = crate::capture::take_shot();
+        let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline (`crate::slfg`): the swap chain is its proxy and generates + paces on GPU.
         let streamline = crate::slfg::live();
@@ -15350,7 +15351,7 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = (shot.is_some() || crate::capture::wanted(frame))
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -15393,7 +15394,7 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                crate::capture::save_read_back(frame, shot, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
