@@ -63,11 +63,12 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// The frame a budgeted wait first dropped a draw with this pipeline in
+    /// (`u64::MAX`: none): the rest of that frame's draws with it are
+    /// dropped too, and from the next frame on `ready` waits in full, so a
+    /// one-time draw unknown to [`Pending::lasting`] can only be lost in one
+    /// frame per pipeline, not forever (#335) ([`dropped_before`]).
+    dropped_in: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -93,7 +94,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_in: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -113,7 +114,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_in: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -593,7 +594,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            dropped_before(p.dropped_in.load(Ordering::Relaxed), frame),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -606,10 +607,12 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // This pipeline has now lost a draw to the budget: the
+                    // rest of this frame's draws with it are budgeted (and
+                    // dropped) too, and the first ask of a later frame
+                    // waits in full (below), so an unknown one-time draw
+                    // can only be lost in one frame, never forever.
+                    let _ = p.dropped_in.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -647,7 +650,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_before: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -659,9 +662,15 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && !dropped_before => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// Whether a budgeted wait dropped a draw with a pipeline in a frame before
+/// `frame` (`dropped_in`, [`Pending`]'s; `u64::MAX`: never).
+fn dropped_before(dropped_in: u64, frame: u64) -> bool {
+    dropped_in != u64::MAX && dropped_in != frame
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -1831,15 +1840,19 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
 /// the title's programs (taken from the Darner fork, `0a7cc751e`).
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
-/// under Wine, the default elsewhere. Reserved, not committed: it costs
-/// address space, not memory.
+/// under Wine, 8 MiB on Windows ([`default_worker_stack`]). Reserved, not
+/// committed: it costs address space, not memory.
 fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(default_worker_stack(crate::host::on_wine())),
     }
+}
+
+fn default_worker_stack(on_wine: bool) -> usize {
+    if on_wine { 64 << 20 } else { 8 << 20 }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.

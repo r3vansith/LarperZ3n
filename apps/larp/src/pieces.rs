@@ -283,6 +283,19 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
     }
 }
 
+/// The index count of a structure's geometry: from the packed index object
+/// `packed` where there is one (its dword at +0xA, the low 23 bits in
+/// triangles), else from the index buffer `ib` (its dword at +8), else 0.
+/// With neither, nothing is read: `ib + 8` of a geometry with no index
+/// buffer is address 8. `read` reads a title dword.
+fn index_count(packed: usize, ib: usize, read: impl FnOnce(usize) -> u32) -> u32 {
+    match (packed, ib) {
+        (0, 0) => 0,
+        (0, ib) => read(ib + 8),
+        (packed, _) => (read(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3),
+    }
+}
+
 /// In place of `xmem_bvh_title_geometry_from_drawable_q(out, geometry,
 /// opaque, own_format)`: the 48-byte geometry `out` from the drawable's
 /// `geometry` (+8 the vertex buffer, whose +0x40 is its format; +0x10 the
@@ -295,7 +308,7 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        let indices = index_count(packed, ib, |at| get::<u32>(at));
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);

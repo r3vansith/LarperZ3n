@@ -71,8 +71,10 @@ unsafe fn put<T>(at: usize, value: T) {
 }
 
 /// The layer could not give a texture or an item what the title reads:
-/// said, then the process stops.
+/// said, then the process stops. A host device that was removed ends the
+/// run as a host GPU failure instead (`buffers::before_stopping`).
 fn stop(what: &str, why: &str) -> ! {
+    buffers::before_stopping(&format!("copies back: {what}: {why}"));
     tracing::error!("copies back: {what}: {why}; stopping");
     std::process::abort()
 }

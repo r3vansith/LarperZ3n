@@ -304,6 +304,18 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     made
 }
 
+/// Checks whether the host GPU device was removed before stopping a copy-back
+/// failure so a TDR ends as a real GPU failure (with removal reason and DRED)
+/// instead of a misleading `WaterTarget` readback abort.
+pub fn before_stopping(what: &str) {
+    if let Some(host) = crate::host::host()
+        // SAFETY: `host.device` is live for the process lifetime.
+        && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+    {
+        crate::host::fail(format_args!("{what}, after the host GPU device was removed"));
+    }
+}
+
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {
