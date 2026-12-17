@@ -198,4 +198,5 @@ Variables added or tuned specifically in **LarperZ3n** (Windows 11, AMD RDNA 4 /
 | `LARP_FOG_TILE_BOUNDS` | `0`, `1` | `1` | Bounds volumetric fog tile indexing to prevent out-of-range reads. Part of the shader cache key. |
 | `LARP_INTERP_HIGH_HALF` | `0`, `1` | `0` (opt-in) | Enables high-half 16-bit pixel interpolator lowering (`emit/interphigh`). Part of the shader cache key. |
 | `LARP_SHADER_NONUNIFORM_HELPER` | `0`, `1` | `1` | Ola 16A (`darner #1118`): marks pixel-shader descriptor heap handles derived from helper-lane-own addresses (`helper_reads_own`) as `NonUniformResourceIndex`. Part of the shader cache key. |
+| `LARP_HEAP_PASS_HELPERS` | `<int>` (`0` disables) | auto | Ola 16B (`vodka-rdna c5764df12`): number of helper threads used to remake bursts of 64+ heap buffer views in parallel (`heappass.rs`), fixing weapon-draw stutter in gunfights. |
 

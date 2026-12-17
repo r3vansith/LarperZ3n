@@ -1519,7 +1519,38 @@ enum Source {
 /// views when the list's refreshes are emptied (a title copy,
 /// `HostList::refresh_key`); the textures' when a texture of the list goes
 /// from another use to one that writes it (`HostList::texture_writes`).
-#[derive(Default)]
+const SEEN_NAMED: u8 = 1 << 0;
+const SEEN_READ: u8 = 1 << 1;
+const SEEN_WRITE: u8 = 1 << 2;
+const SEEN_TEXTURE: u8 = 1 << 3;
+const SEEN_OWNED_READ: u8 = 1 << 4;
+const SEEN_OWNED_WRITE: u8 = 1 << 5;
+const SEEN_OBJECT_READ: u8 = 1 << 6;
+const SEEN_BUF_MASK: u8 = SEEN_READ | SEEN_WRITE;
+const SEEN_OWNED_MASK: u8 = SEEN_OWNED_READ | SEEN_OWNED_WRITE;
+
+/// 2-way set-associative L1D/L2 cache (1024 sets × 2 ways × 8 B = 16 KiB)
+/// sitting in front of `Seen::flags`, ported from `vodka-amd` (`6e456223a` + `e085eaa6f`).
+const SEEN_CACHE_BITS: usize = 10;
+const SEEN_CACHE_SETS: usize = 1 << SEEN_CACHE_BITS;
+const SEEN_CACHE_MASK: usize = SEEN_CACHE_SETS - 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct SeenCacheEntry {
+    slot: u32,
+    epoch: u16,
+    flags: u8,
+    _pad: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct SeenCacheSet([SeenCacheEntry; 2]);
+
+const _: () = assert!(std::mem::size_of::<SeenCacheEntry>() == 8);
+const _: () = assert!(std::mem::size_of::<SeenCacheSet>() == 16);
+
 struct Seen {
     /// The state's serial in the order of lists the bits stand under.
     live: u64,
@@ -1528,19 +1559,18 @@ struct Seen {
     textures: u64,
     /// `crate::bufobj::opened` as last looked at.
     opened: u64,
-    named: Bits,
-    /// Buffer views ready for a read, for unordered access; texture views
-    /// ready for a read.
-    read: Bits,
-    write: Bits,
-    texture: Bits,
-    /// Buffer views of a copy whose card buffer is the layer's, held by the
-    /// list: ready for a read, for any use (the fed heap's, whose shader
-    /// writes stay in it).
-    owned_read: Bits,
-    owned_write: Bits,
-    /// Buffer views of a buffer object's copy ready for a read.
-    object_read: Bits,
+    /// Per-slot bitflags (`SEEN_*`) in one contiguous table.
+    flags: Vec<u8>,
+    /// 2-way set-associative 16 KiB cache of recent `(slot -> flags)` lookups.
+    cache: Box<[SeenCacheSet; SEEN_CACHE_SETS]>,
+    /// Monotonic O(1) invalidation epoch for `cache` (never 0).
+    cache_epoch: u16,
+    /// Dirty-slot lists for O(active) clearing of each independent flag group.
+    named_dirty: Vec<u32>,
+    buf_dirty: Vec<u32>,
+    tex_dirty: Vec<u32>,
+    owned_dirty: Vec<u32>,
+    obj_dirty: Vec<u32>,
     /// How often the buffer views' bits (`read`, `write`), the texture
     /// views' (`texture`) and the buffer objects' (`object_read`) were
     /// emptied, each with `named` too: while one stands, every bit of its
@@ -1548,6 +1578,33 @@ struct Seen {
     buffers_emptied: u64,
     textures_emptied: u64,
     objects_emptied: u64,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        let cache = vec![SeenCacheSet::default(); SEEN_CACHE_SETS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed length");
+        Self {
+            live: 0,
+            list: 0,
+            refresh: 0,
+            textures: 0,
+            opened: 0,
+            flags: Vec::new(),
+            cache,
+            cache_epoch: 1,
+            named_dirty: Vec::new(),
+            buf_dirty: Vec::new(),
+            tex_dirty: Vec::new(),
+            owned_dirty: Vec::new(),
+            obj_dirty: Vec::new(),
+            buffers_emptied: 0,
+            textures_emptied: 0,
+            objects_emptied: 0,
+        }
+    }
 }
 
 /// What a later use of a view made readable needs in the same list
@@ -1579,20 +1636,103 @@ impl Steady {
 }
 
 impl Seen {
+    #[inline(always)]
+    fn cache_idx(n: usize) -> usize {
+        (n ^ (n >> SEEN_CACHE_BITS)) & SEEN_CACHE_MASK
+    }
+
+    #[inline(always)]
+    fn invalidate_cache(&mut self) {
+        self.cache_epoch = self.cache_epoch.wrapping_add(1);
+        if self.cache_epoch == 0 {
+            self.cache_epoch = 1;
+            self.cache.fill(SeenCacheSet::default());
+        }
+    }
+
+    #[inline(always)]
+    fn update_cache(&mut self, n: usize, f: u8) {
+        let idx = Self::cache_idx(n);
+        let slot = n as u32;
+        let epoch = self.cache_epoch;
+        let set = &mut self.cache[idx].0;
+        let entry = SeenCacheEntry { slot, epoch, flags: f, _pad: 0 };
+        if set[0].epoch != epoch || set[0].slot == slot {
+            set[0] = entry;
+        } else {
+            set[1] = set[0];
+            set[0] = entry;
+        }
+    }
+
+    #[inline(always)]
+    fn slot_flags_cached(&mut self, n: usize) -> u8 {
+        let idx = Self::cache_idx(n);
+        let slot = n as u32;
+        let epoch = self.cache_epoch;
+        let set = &mut self.cache[idx].0;
+        if set[0].epoch == epoch && set[0].slot == slot {
+            return set[0].flags;
+        }
+        if set[1].epoch == epoch && set[1].slot == slot {
+            let hit = set[1];
+            set[1] = set[0];
+            set[0] = hit;
+            return hit.flags;
+        }
+        let f = self.flags.get(n).copied().unwrap_or(0);
+        set[1] = set[0];
+        set[0] = SeenCacheEntry { slot, epoch, flags: f, _pad: 0 };
+        f
+    }
+
+    #[inline(always)]
+    fn ensure_slot(&mut self, n: usize) {
+        if n >= self.flags.len() {
+            self.flags.resize(n + 1, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn is_named(&mut self, n: usize) -> bool {
+        self.slot_flags_cached(n) & SEEN_NAMED != 0
+    }
+
+    #[inline(always)]
+    fn mark_named(&mut self, n: usize) {
+        self.ensure_slot(n);
+        let cell = &mut self.flags[n];
+        if *cell & SEEN_NAMED == 0 {
+            *cell |= SEEN_NAMED;
+            self.named_dirty.push(n as u32);
+        }
+        let f = *cell;
+        self.update_cache(n, f);
+    }
+
     fn clear(&mut self) {
         (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
-        self.named.clear();
+        for n in self.named_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_NAMED;
+        }
         self.empty_list_bits();
     }
 
     /// Every made-readable bit, at another host list or serial.
     fn empty_list_bits(&mut self) {
-        self.read.clear();
-        self.write.clear();
-        self.texture.clear();
-        self.owned_read.clear();
-        self.owned_write.clear();
-        self.object_read.clear();
+        for n in self.buf_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_BUF_MASK;
+        }
+        for n in self.tex_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_TEXTURE;
+        }
+        for n in self.owned_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_OWNED_MASK;
+        }
+        for n in self.obj_dirty.drain(..) {
+            self.flags[n as usize] &= !SEEN_OBJECT_READ;
+        }
+        self.invalidate_cache();
         self.buffers_emptied += 1;
         self.textures_emptied += 1;
         self.objects_emptied += 1;
@@ -1613,78 +1753,143 @@ impl Seen {
         }
     }
 
+    #[inline(always)]
+    fn ready_from_flags(&mut self, list: &HostList, f: u8, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        if texture {
+            if kind != ResourceType::Srv || self.textures_now(list) {
+                return None;
+            }
+            (f & SEEN_TEXTURE != 0).then_some(Lasts::Counts)
+        } else if kind == ResourceType::Uav {
+            if f & SEEN_OWNED_WRITE != 0 {
+                return Some(Lasts::List);
+            }
+            if self.refreshes_now(list) {
+                return None;
+            }
+            (f & SEEN_WRITE != 0).then_some(Lasts::Counts)
+        } else {
+            if f & SEEN_OWNED_READ != 0 {
+                return Some(Lasts::List);
+            }
+            if f & SEEN_OBJECT_READ != 0 {
+                return Some(Lasts::Opening);
+            }
+            if self.refreshes_now(list) {
+                return None;
+            }
+            (f & SEEN_READ != 0).then_some(Lasts::Counts)
+        }
+    }
+
+    /// Combined `named` + `ready` check in a single cached byte load.
+    #[inline(always)]
+    fn named_ready_opt(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Option<Lasts>> {
+        let f = self.slot_flags_cached(n);
+        if f & SEEN_NAMED == 0 {
+            return None;
+        }
+        Some(self.ready_from_flags(list, f, kind, texture))
+    }
+
     /// Whether slot `n`'s view was made readable for a use of `kind` in
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
+    #[inline(always)]
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
-        if texture {
-            (kind == ResourceType::Srv && {
-                self.textures_now(list);
-                self.texture.test(n)
-            })
-            .then_some(Lasts::Counts)
-        } else if kind == ResourceType::Uav {
-            if self.owned_write.test(n) {
-                return Some(Lasts::List);
-            }
-            self.refreshes_now(list);
-            self.write.test(n).then_some(Lasts::Counts)
-        } else {
-            if self.owned_read.test(n) {
-                return Some(Lasts::List);
-            }
-            if self.object_read.test(n) {
-                return Some(Lasts::Opening);
-            }
-            self.refreshes_now(list);
-            self.read.test(n).then_some(Lasts::Counts)
-        }
+        let f = self.slot_flags_cached(n);
+        self.ready_from_flags(list, f, kind, texture)
     }
 
     /// Slot `n`'s view was made readable in `list`, `steady` so.
     fn made_ready(&mut self, list: &HostList, n: usize, steady: Steady) {
-        match steady {
+        let updated = match steady {
             Steady::Held { writes } => {
-                self.owned_read.set(n);
-                if writes {
-                    self.owned_write.set(n);
+                let bits = if writes { SEEN_OWNED_READ | SEEN_OWNED_WRITE } else { SEEN_OWNED_READ };
+                self.ensure_slot(n);
+                let cell = &mut self.flags[n];
+                if *cell & SEEN_OWNED_MASK == 0 {
+                    self.owned_dirty.push(n as u32);
                 }
+                *cell |= bits;
+                *cell
             }
-            Steady::Object => self.object_read.set(n),
-            Steady::Read | Steady::Any => {
-                self.refreshes_now(list);
-                self.read.set(n);
-                if matches!(steady, Steady::Any) {
-                    // (A view of nothing is a texture view to `quick` too.)
-                    self.textures_now(list);
-                    self.write.set(n);
-                    self.texture.set(n);
+            Steady::Object => {
+                self.ensure_slot(n);
+                let cell = &mut self.flags[n];
+                if *cell & SEEN_OBJECT_READ == 0 {
+                    self.obj_dirty.push(n as u32);
                 }
+                *cell |= SEEN_OBJECT_READ;
+                *cell
+            }
+            Steady::Read => {
+                self.refreshes_now(list);
+                self.ensure_slot(n);
+                let cell = &mut self.flags[n];
+                if *cell & SEEN_BUF_MASK == 0 {
+                    self.buf_dirty.push(n as u32);
+                }
+                *cell |= SEEN_READ;
+                *cell
+            }
+            Steady::Any => {
+                self.refreshes_now(list);
+                // (A view of nothing is a texture view to `quick` too.)
+                self.textures_now(list);
+                self.ensure_slot(n);
+                let cell = &mut self.flags[n];
+                if *cell & SEEN_BUF_MASK == 0 {
+                    self.buf_dirty.push(n as u32);
+                }
+                if *cell & SEEN_TEXTURE == 0 {
+                    self.tex_dirty.push(n as u32);
+                }
+                *cell |= SEEN_READ | SEEN_WRITE | SEEN_TEXTURE;
+                *cell
             }
             Steady::Texture => {
                 self.textures_now(list);
-                self.texture.set(n);
+                self.ensure_slot(n);
+                let cell = &mut self.flags[n];
+                if *cell & SEEN_TEXTURE == 0 {
+                    self.tex_dirty.push(n as u32);
+                }
+                *cell |= SEEN_TEXTURE;
+                *cell
             }
-        }
+        };
+        self.update_cache(n, updated);
     }
 
-    fn refreshes_now(&mut self, list: &HostList) {
+    #[inline(always)]
+    fn refreshes_now(&mut self, list: &HostList) -> bool {
         let epoch = list.refresh_key().1;
         if epoch != self.refresh {
             self.refresh = epoch;
-            self.read.clear();
-            self.write.clear();
+            for n in self.buf_dirty.drain(..) {
+                self.flags[n as usize] &= !SEEN_BUF_MASK;
+            }
+            self.invalidate_cache();
             self.buffers_emptied += 1;
+            return true;
         }
+        false
     }
 
-    fn textures_now(&mut self, list: &HostList) {
+    #[inline(always)]
+    fn textures_now(&mut self, list: &HostList) -> bool {
         let writes = list.texture_writes();
         if writes != self.textures {
             self.textures = writes;
-            self.texture.clear();
+            for n in self.tex_dirty.drain(..) {
+                self.flags[n as usize] &= !SEEN_TEXTURE;
+            }
+            self.invalidate_cache();
             self.textures_emptied += 1;
+            return true;
         }
+        false
     }
 
     /// Before a bind's first entry (and only then: an ask of a buffer
@@ -1693,7 +1898,10 @@ impl Seen {
         let opened = crate::bufobj::opened();
         if opened != self.opened {
             self.opened = opened;
-            self.object_read.clear();
+            for n in self.obj_dirty.drain(..) {
+                self.flags[n as usize] &= !SEEN_OBJECT_READ;
+            }
+            self.invalidate_cache();
             self.objects_emptied += 1;
         }
     }
@@ -1842,36 +2050,6 @@ enum Sight {
 fn count_view(sight: Sight) {
     #[cfg(feature = "diagnostics")]
     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SIGHTS + sight as usize, 1);
-}
-
-/// Bits by number, grown as set; emptied by the words set since.
-#[derive(Default)]
-struct Bits {
-    words: Vec<u64>,
-    set: Vec<u32>,
-}
-
-impl Bits {
-    fn test(&self, n: usize) -> bool {
-        self.words.get(n / 64).is_some_and(|w| w & 1 << (n % 64) != 0)
-    }
-
-    fn set(&mut self, n: usize) {
-        let at = n / 64;
-        if at >= self.words.len() {
-            self.words.resize(at + 1, 0);
-        }
-        if self.words[at] == 0 {
-            self.set.push(at as u32);
-        }
-        self.words[at] |= 1 << (n % 64);
-    }
-
-    fn clear(&mut self) {
-        for at in self.set.drain(..) {
-            self.words[at as usize] = 0;
-        }
-    }
 }
 
 /// Single dynamic slots a list takes at a time (`State::single`).
@@ -7101,8 +7279,7 @@ impl State {
         if staged_here
             && let Some(q) = stage::quick(&r)
             && let Some(n) = stage::numbered(q.index)
-            && self.seen.named.test(n)
-            && self.seen.ready(list, n, kind, q.texture).is_some()
+            && self.seen.named_ready_opt(list, n, kind, q.texture).flatten().is_some()
         {
             let actual = host.slot_shape(q.index);
             if actual == base_shape {
@@ -7129,7 +7306,7 @@ impl State {
                     let index = taken.index();
                     let n = stage::numbered(index);
                     if let Some(n) = n {
-                        self.seen.named.set(n);
+                        self.seen.mark_named(n);
                     }
                     let texture = taken.texture().is_some();
                     #[cfg(feature = "diagnostics")]
@@ -8112,9 +8289,7 @@ impl State {
             && q.index == word
             && let Some(n) = stage::numbered(word)
         {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
-            {
+            if let Some(lasts) = self.seen.named_ready_opt(list, n, kind, q.texture).flatten() {
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, &r, !q.texture);
                 count_view(Sight::Repeat);
@@ -8124,7 +8299,7 @@ impl State {
                 && taken.index() == word
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
+                    Some(steady) if self.seen.is_named(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
                     }
@@ -8306,9 +8481,8 @@ impl State {
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
             && let Some(n) = stage::numbered(q.index)
-            && self.seen.named.test(n)
+            && let Some(ready) = self.seen.named_ready_opt(list, n, kind, q.texture)
         {
-            let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
@@ -8359,11 +8533,11 @@ impl State {
                         (false, Found::Fallback) => Sight::Fallback,
                     });
                     match n {
-                        Some(n) if self.seen.named.test(n) => count_view(Sight::Repeat),
+                        Some(n) if self.seen.is_named(n) => count_view(Sight::Repeat),
                         _ => {
                             count_view(Sight::First);
                             if let Some(n) = n {
-                                self.seen.named.set(n);
+                                self.seen.mark_named(n);
                             }
                         }
                     }
