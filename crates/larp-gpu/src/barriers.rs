@@ -1283,6 +1283,15 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Records a global barrier of everything before and everything after ([`FULL`]) into `list`:
+/// around the layer's clears of a dropped ray-tracing dispatch's outputs (`crate::draw`,
+/// `LARP_RT_DROP_CLEAR`), whose sync (a clear of an unordered view) the title's barriers
+/// around the dispatch, made for a compute shader's, do not name.
+pub(crate) fn full(list: &HostList) {
+    list.bump_indirect_epoch();
+    record(&list.list7, &[FULL], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

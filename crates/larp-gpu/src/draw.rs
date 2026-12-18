@@ -4496,12 +4496,19 @@ impl State {
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            if stage.heap_structures
+                && let Err(why) = crate::rt::heap_structures(list, &stage.shader.hash)
+            {
+                self.drop_clear(list, stage, compute, why);
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
-            if stage.plan_memory && !stage.plan_structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if stage.plan_memory
+                && !stage.plan_structures
+                && let Err(why) = crate::rt::walks_unbuilt(&stage.shader.hash)
+            {
+                self.drop_clear(list, stage, compute, why);
                 return false;
             }
             let t = stage.translated();
@@ -4752,8 +4759,12 @@ impl State {
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
                             .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
+                        let (gpu, array) = match crate::rt::structure(list, title, &stage.shader.hash, k) {
+                            Ok(found) => found,
+                            Err(why) => {
+                                self.drop_clear(list, stage, compute, why);
+                                return false;
+                            }
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
@@ -4912,7 +4923,113 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        // A dispatch that traces rays runs: a dispatch of its program dropped later in this
+        // frame leaves its outputs as it wrote them (`LARP_RT_DROP_CLEAR`).
+        if compute && crate::rt::drop_clear_on() {
+            for stage in &p.stages {
+                if stage.heap_structures || stage.plan_structures || stage.plan_memory {
+                    crate::rt::drop_clear_ran(&stage.shader.hash);
+                }
+            }
+        }
         true
+    }
+
+    /// `LARP_RT_DROP_CLEAR`: a ray-tracing dispatch of `stage` dropped for `why` has, on
+    /// `list` in its place, the texture views it would write cleared to what it writes where
+    /// its rays find nothing (`crate::rt::drop_clear_bits`): the unordered views of the tables
+    /// its program declares (its used resources, `Plan`), at the entries the bound tables hold
+    /// now. Its buffer views (title memory through host copies) are left as they were, and so
+    /// is a dispatch of a program that ran earlier in the frame (`crate::rt::drop_clear_due`).
+    /// Each view is made at a single slot of the bound view heap and at a slot the shaders do
+    /// not see, as `ClearUnorderedAccessViewUint` asks, between two global barriers of
+    /// everything: the title's barriers around the dispatch name a compute shader's sync, not
+    /// a clear's. The texture is in the layout the title gave it for the dispatch, which writes
+    /// it there.
+    fn drop_clear(&mut self, list: &HostList, stage: &crate::pipeline::host::Stage, compute: bool, why: crate::rt::Dropped) {
+        use crate::descriptor::host::DropOutput;
+        if !compute || !why.clears() {
+            return;
+        }
+        let hash = stage.shader.hash.as_str();
+        if !crate::rt::drop_clear_due(hash) {
+            return;
+        }
+        let t = stage.translated();
+        let mut outputs: Vec<(u64, u32)> = Vec::new();
+        for table_plan in &stage.plan.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            for u in table_plan.used.iter().filter(|u| u.kind == ResourceType::Uav) {
+                let k = u.table_offset_dwords / 8;
+                if !outputs.contains(&(table, k)) {
+                    outputs.push((table, k));
+                }
+            }
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|heap| Some((heap, heap.host()?))) else {
+            crate::rt::drop_cleared(hash, 0, 0, outputs.len() as u32);
+            return;
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, 0u32);
+        let mut fenced = false;
+        for (table, k) in outputs {
+            // An entry the title left without a view: the dispatch would write nothing there.
+            let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                continue;
+            };
+            let (texture, desc, format) = match crate::descriptor::host::drop_output(&view) {
+                DropOutput::Texture(texture, desc, format) => (texture, desc, format),
+                DropOutput::Buffer => {
+                    buffers += 1;
+                    continue;
+                }
+                DropOutput::Unmade => {
+                    unmade += 1;
+                    continue;
+                }
+            };
+            // A program that stores to no texture leaves its texture views as they are.
+            if !t.stores_images {
+                continue;
+            }
+            let Some(cpu) = crate::descriptor::host::drop_clear_slot() else {
+                unmade += 1;
+                continue;
+            };
+            let Some(index) = self.single(heap_key, host) else {
+                unmade += 1;
+                continue;
+            };
+            if !crate::descriptor::host::write_drop_output(&texture, desc.as_ref(), host.cpu(index))
+                || !crate::descriptor::host::write_drop_output(&texture, desc.as_ref(), cpu)
+            {
+                unmade += 1;
+                continue;
+            }
+            if !fenced {
+                crate::barriers::full(list);
+                fenced = true;
+            }
+            // As the dispatch's bind does: the list uses the texture as written.
+            let _ = readable(list, ResourceType::Uav, &view, None);
+            list.keep(&texture);
+            let bits = crate::rt::drop_clear_bits(hash, k, format);
+            // SAFETY: an open list; the bound view heap holds the slot `index`, and the slot
+            // of `cpu` the same view of the texture, which the list keeps.
+            unsafe { list.list.ClearUnorderedAccessViewUint(host.gpu_handle(index), cpu, &texture, &[bits; 4], &[]) };
+            views += 1;
+        }
+        if fenced {
+            crate::barriers::full(list);
+        }
+        crate::rt::drop_cleared(hash, views, buffers, unmade);
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's

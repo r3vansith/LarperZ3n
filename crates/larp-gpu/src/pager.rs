@@ -211,10 +211,145 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// The pool budget [`raised_budget`] gives when none is asked for: 12 GiB.
+const RAISED_DEFAULT: u64 = 12 << 30;
+/// The most a budget asked for at launch is raised to.
+const RAISED_MOST: u64 = 16 << 30;
+/// The least dedicated memory of a card whose pool is raised (16 GB cards and up).
+const RAISED_MIN_CARD: u64 = 14 << 30;
+/// The most 64 KiB pages the title's mip job may be told are free
+/// ([`clamp_free_bytes`]).
+pub const FREE_PAGES_MOST: u64 = 0x7FFF;
+
+/// The title's mip job's allocation (title+0x20CF700, `fn(free_bytes)`) is
+/// detoured to [`clamp_free_bytes`]: without it the pool is never raised.
+static FREE_CLAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The pool's budget was raised ([`lower_budget`]): the detour clamps from now on.
+static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_STREAM_POOL_12G` (off by default; `1`/`on`/`true`/`yes` turns it on): on a card of
+/// 14 GiB or more the title's pool budget, 6236 MB as Series X, is raised to 12 GiB (or to a
+/// budget asked for at launch above the title's, up to 16 GiB), within three fifths of the
+/// card's memory (three quarters for one asked for) and three quarters of the pager's arena,
+/// the category budgets in the same ratio. Only with the title's mip job clamped
+/// ([`clamp_free_bytes`]). Read once.
+pub fn stream_pool_12g() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STREAM_POOL_12G")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("streamed memory: the pool may be raised past the title's budget on cards of 14 GiB or more (LARP_STREAM_POOL_12G)");
+        }
+        on
+    })
+}
+
+/// The detour of the title's mip job allocation is in place (or not).
+pub fn set_free_clamp(placed: bool) {
+    FREE_CLAMP.store(placed, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the pool's budget was raised past the title's ([`stream_pool_12g`]).
+pub fn raised() -> bool {
+    RAISED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The free bytes the title's mip job allocation is given with a raised pool:
+/// at most [`FREE_PAGES_MOST`] pages of 64 KiB. The job keeps
+/// `free_bytes >> 16` as a 32-bit count and later shifts it back left by 16
+/// in 32 bits, which a pool raised past 2 GiB free would overflow into a
+/// negative size. A count of zero or less is passed as it is.
+pub fn clamp_free_bytes(free_bytes: i64) -> u64 {
+    if free_bytes <= 0 {
+        free_bytes as u64
+    } else {
+        ((free_bytes as u64 >> 16).min(FREE_PAGES_MOST)) << 16
+    }
+}
+
+/// The raised pool budget for a title's `own`, a budget `asked` for at
+/// launch (0: none), an arena of `arena` bytes and a card of `card` bytes;
+/// `None` where it would be no raise.
+fn raised_budget(asked: u64, own: u64, arena: u64, card: u64) -> Option<u64> {
+    if own == 0 || card < RAISED_MIN_CARD {
+        return None;
+    }
+    let mut target = if asked > own {
+        asked.min(RAISED_MOST).min(card * 3 / 4)
+    } else {
+        RAISED_DEFAULT.min(card * 3 / 5)
+    };
+    if arena > 0 {
+        target = target.min(arena * 3 / 4);
+    }
+    let target = target & !0xFFFF;
+    (target > own).then_some(target)
+}
+
+/// [`lower_budget`] with [`stream_pool_12g`] on a card of 14 GiB or more:
+/// whether it dealt with the budget (raised it, or left the title's on
+/// purpose) or [`lower_budget`] goes on as without the switch.
+fn raise_budget(asked: u64, card: u64) -> bool {
+    if !stream_pool_12g() || card < RAISED_MIN_CARD {
+        return false;
+    }
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if asked != 0 && asked <= own {
+        return false;
+    }
+    if !FREE_CLAMP.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::warn!(
+            title_mb = own >> 20,
+            "streamed memory: the pool is not raised (LARP_STREAM_POOL_12G): the title's mip job allocation is not \
+             detoured to clamp its free pages; the title's budget stays"
+        );
+        return true;
+    }
+    let arena = RESERVED.load(Relaxed) as u64;
+    let Some(target) = raised_budget(asked, own, arena, card) else {
+        tracing::info!(
+            title_mb = own >> 20,
+            arena_mb = arena >> 20,
+            card_mb = card >> 20,
+            "streamed memory: the pool is not raised (LARP_STREAM_POOL_12G): no room above the title's budget"
+        );
+        return true;
+    };
+    RAISED.store(true, std::sync::atomic::Ordering::Release);
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets in its mapped image, as in `lower_budget`.
+        unsafe {
+            c[0] = at.read_volatile();
+            c[1] = ((u128::from(c[0]) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF;
+            at.write_volatile(c[1]);
+        }
+    }
+    // SAFETY: the title's pool budget, as above.
+    unsafe { (t.budget as *mut u64).write_volatile(target) };
+    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    tracing::info!(
+        "streamed memory: the title's pool budget raised from {} MB to {} MB (LARP_STREAM_POOL_12G, its mip job's \
+         free pages clamped), its category budgets from {} MB to {} MB",
+        own >> 20,
+        target >> 20,
+        mb(0),
+        mb(1)
+    );
+    true
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if raise_budget(asked, physical) {
+        return;
+    }
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {

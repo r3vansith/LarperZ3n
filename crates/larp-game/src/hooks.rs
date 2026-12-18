@@ -742,6 +742,12 @@ pub struct StreamPager {
     /// a copy is wanted, `xmem_new16`, the size of a plain texture.
     pub readback_dest: Function,
     pub readback_calls: ReadbackCalls,
+    /// The mip job's allocation, `fn(free_bytes)`: it keeps
+    /// `(free_bytes >> 16) as i32` free 64 KiB pages at `[job + 0x24]`, which
+    /// a later `shl eax, 0x10` makes bytes again in 32 bits. Detoured only to
+    /// clamp that count when the pool is raised past the title's budget
+    /// (`larp_gpu::pager::clamp_free_bytes`, `LARP_STREAM_POOL_12G`).
+    pub mip_job_alloc: Function,
     /// Offsets in the image of `g_xmem_pager_lock` and the functions that
     /// take and give it.
     pub lock: usize,
@@ -1509,6 +1515,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             copy_wanted: 0x4F6_68F0,
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
+        },
+        // `push rsi`, `push rdi`, `sub rsp, 28h`, `mov rdi, rcx`.
+        mip_job_alloc: Function {
+            rva: 0x20C_F700,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF],
+            rip_relative: &[],
         },
         lock: 0x71B_FAD8,
         lock_fn: 0x4B40,

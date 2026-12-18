@@ -3587,6 +3587,21 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// A kept thing of at least `size` bytes, the smallest such, with its
+    /// size: one kept for a large ask does not go to a small one first.
+    fn take_at_least(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s >= size)
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i)?;
+        let (thing, kept) = self.kept.remove(at);
+        self.bytes -= kept;
+        Some((thing, kept))
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -3601,6 +3616,18 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// The most bytes of lists' indirect argument buffers kept while no list holds them.
+const INDIRECT_SPARE_MOST: u64 = 64 << 20;
+/// Lists' indirect argument buffers ([`HostList::indirect_scratch`]) no list holds, given back
+/// at a list's clear so idle lists do not pin card memory.
+static INDIRECT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// Keeps `buffer` (`size` bytes) among `spare`'s, or lets it go past `most`, outside the lock.
+fn give_spare(spare: &Mutex<Spare<ID3D12Resource>>, buffer: ID3D12Resource, size: u64, most: u64) {
+    let past = spare.lock().unwrap_or_else(|e| e.into_inner()).give(buffer, size, most);
+    drop(past);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -11557,6 +11584,10 @@ impl HostList {
         if used & USED_CARD_CONSTANTS != 0 {
             return_card_constants(&self.card_constants);
         }
+        let indirect = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((buffer, cap)) = indirect {
+            give_spare(&INDIRECT_SPARE, buffer, cap, INDIRECT_SPARE_MOST);
+        }
         if used & USED_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -12762,19 +12793,27 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
+        // Another list's large enough, given back at its clear ([`INDIRECT_SPARE`]), else one
+        // made: a piece of a heap of ours (`crate::heaps`), where a clamp writes a place before
+        // the execution it is for fetches there.
+        let kept = INDIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_at_least(needed);
+        let (buffer, alloc) = match kept {
+            Some(kept) => kept,
+            None => {
+                let host = host()?;
+                let buffer = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Bind,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+                name(&buffer, || format!("indirect arguments {alloc:#x}"));
+                (buffer, alloc)
+            }
+        };
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, _)) = old {
