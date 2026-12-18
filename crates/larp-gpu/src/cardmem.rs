@@ -289,6 +289,16 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
+/// independent of `LARP_ALIAS_SHARE`.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's

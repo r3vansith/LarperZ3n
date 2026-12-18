@@ -854,6 +854,9 @@ struct Structure {
     resource: ID3D12Resource,
     /// Its card address: its name for one the title allocates, its range's for a prebuilt one.
     gpu: u64,
+    /// Inline cached `range.as_ref().map_or(NONE, |r| r.at as u32)` so `rt::live`
+    /// fills the GPU offsets array without pointer-chasing every `Arc<Range>`.
+    range_at: u32,
     /// The host's size of it.
     size: u64,
     /// Its range of a [`Slab`]: a prebuilt structure's (made by a rehydrate). `None`: one the
@@ -863,6 +866,9 @@ struct Structure {
     /// by the record, the top levels built over it ([`Holds`]) and every list and heap slot that
     /// names it. `None` in a slab or a block made whole.
     span: Option<Arc<Span>>,
+    /// Bundled RAII keep-alive (`lease`, `span`, `range`) for bottom levels so
+    /// `rt::live` takes one `Arc::clone` instead of up to three per BLAS.
+    blas_keep: Option<Arc<BlasKeep>>,
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
@@ -883,8 +889,6 @@ struct Structure {
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
-    /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1065,39 +1069,24 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
-/// Appends bottom-level entries and their optional holds. The table and offsets have one
-/// item per bottom level; the hold lists and ranges contain only present values.
-fn live_parts<'a, I, B, L, S, R>(
+/// Appends bottom-level entries and their optional bundled keeps. The table and offsets have one
+/// item per bottom level; the keep list contains only present values.
+fn live_parts<'a, I, B, K>(
     items: I,
     count: usize,
     buffer_key: impl Fn(&B) -> usize,
-) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
+) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<K>)
 where
-    I: IntoIterator<
-        Item = (
-            bool,
-            u64,
-            u64,
-            u32,
-            &'a B,
-            Option<&'a L>,
-            Option<&'a S>,
-            Option<&'a R>,
-        ),
-    >,
+    I: IntoIterator<Item = (bool, u64, u64, u32, &'a B, Option<&'a K>)>,
     B: Clone + 'a,
-    L: Clone + 'a,
-    S: Clone + 'a,
-    R: Clone + 'a,
+    K: Clone + 'a,
 {
     let mut table = Vec::with_capacity(count * 2);
     let mut offsets = Vec::with_capacity(count);
     let mut buffers = Vec::new();
     let mut held_buffers = crate::host::FastSet::with_capacity_and_hasher(count, Default::default());
-    let mut leases = Vec::with_capacity(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
-    for (top, address, gpu, offset, buffer, lease, span, range) in items {
+    let mut keeps = Vec::with_capacity(count);
+    for (top, address, gpu, offset, buffer, keep) in items {
         if top {
             continue;
         }
@@ -1108,29 +1097,22 @@ where
         if held_buffers.insert(buffer_key(buffer)) {
             buffers.push(buffer.clone());
         }
-        if let Some(lease) = lease {
-            leases.push(lease.clone());
-        }
-        if let Some(span) = span {
-            spans.push(span.clone());
-        }
-        if let Some(range) = range {
-            ranges.push(range.clone());
+        if let Some(keep) = keep {
+            keeps.push(keep.clone());
         }
     }
-    (table, offsets, buffers, leases, spans, ranges)
+    (table, offsets, buffers, keeps)
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
 /// card address) in the order of the names (the two equal for a structure the title
 /// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, what a top level built from the table holds
-/// ([`Holds`]), and the copies' ranges.
+/// beside each entry the pool offset of its copy, and what a top level built from the table holds
+/// ([`Holds`]).
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
     holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -1147,7 +1129,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, buffers, leases, spans, ranges) = {
+    let (at, table, offsets, buffers, keeps) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1155,53 +1137,65 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        // Build the persistent arrays directly, in the order of title addresses.
+        // Build the persistent arrays directly, in the order of title addresses:
+        // reads cached `range_at` inline without chasing `Arc<Range>`, deduplicates
+        // slab resources before COM cloning, and clones one bundled `Arc<BlasKeep>` per BLAS.
         let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
         let items = m
             .as_ref()
             .into_iter()
             .flat_map(|m| m.iter())
-            .map(|(&address, s)| {
-                (
-                    s.top,
-                    address,
-                    s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
-                    &s.resource,
-                    s.lease.as_ref(),
-                    s.span.as_ref(),
-                    s.range.as_ref(),
-                )
-            });
-        let (table, offsets, buffers, leases, spans, ranges) =
-            live_parts(items, count, |r| r.as_raw() as usize);
-        (at, table, offsets, buffers, leases, spans, ranges)
+            .map(|(&address, s)| (s.top, address, s.gpu, s.range_at, &s.resource, s.blas_keep.as_ref()));
+        let (table, offsets, buffers, keeps) = live_parts(items, count, |r| r.as_raw() as usize);
+        (at, table, offsets, buffers, keeps)
     };
     let live = Arc::new(Live {
         table,
         offsets,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, keeps }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
     live
 }
 
+/// Per-BLAS bundled RAII keep-alive holding its slab [`Lease`], reserved-block
+/// [`Span`], and positions pool [`Range`] behind a single [`Arc`].
+struct BlasKeep {
+    #[allow(dead_code)]
+    lease: Option<Arc<Lease>>,
+    #[allow(dead_code)]
+    span: Option<Arc<Span>>,
+    #[allow(dead_code)]
+    range: Option<Arc<Range>>,
+}
+
+impl BlasKeep {
+    fn from_parts(
+        top: bool,
+        lease: &Option<Arc<Lease>>,
+        span: &Option<Arc<Span>>,
+        range: &Option<Arc<Range>>,
+    ) -> Option<Arc<Self>> {
+        if top || (lease.is_none() && span.is_none() && range.is_none()) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            lease: lease.clone(),
+            span: span.clone(),
+            range: range.clone(),
+        }))
+    }
+}
+
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
-/// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
-/// ranges ([`Lease`]) and the spans of the others' bytes in a reserved block ([`Span`]), so
-/// that no buffer a top level's instances may name is released, no slab range is another
-/// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
-/// or a list that built or used it is not reset (a top-level build may read its bottom levels).
-/// (A range of the arena is the title's to hand out again, by its own order.)
+/// they lie in, each once (the arena's [`Block`], the [`Slab`]s), and each bottom level's
+/// bundled [`BlasKeep`] (`Lease`, `Span`, and positions `Range`).
 struct Holds {
     #[allow(dead_code)]
     buffers: Vec<ID3D12Resource>,
     #[allow(dead_code)]
-    leases: Vec<Arc<Lease>>,
-    #[allow(dead_code)]
-    spans: Vec<Arc<Span>>,
+    keeps: Vec<Arc<BlasKeep>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1328,9 +1322,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         }
         if let Some(prev) = &s.prev_holds {
             keep_holds(list, prev);
-        }
-        if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
@@ -2509,7 +2500,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_build_flags, from_geom_sig, from_indices) = (from.build_flags, from.geom_sig, from.indices.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let from_range = from.range.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -2578,15 +2569,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        let range_at = range.as_ref().map_or(NONE, |r| r.at as u32);
+        let blas_keep = BlasKeep::from_parts(top, &None, &span, &range);
         if let Some(old) = put(
             m,
             dest,
             Structure {
                 resource,
                 gpu,
+                range_at,
                 size,
                 lease: None,
                 span,
+                blas_keep,
                 top,
                 updatable,
                 build_flags: from_build_flags,
@@ -2596,7 +2591,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 prev_span: None,
                 build_gen: BUILD_GEN.fetch_add(1, Ordering::Relaxed),
                 range,
-                ranges,
                 compactable,
                 compacted,
                 updated,
@@ -3358,7 +3352,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
-    let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3376,7 +3370,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         };
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
         let bytes = (table.len() as u64 * 8).max(16);
         let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the table fits.
@@ -3411,7 +3404,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, out.clone(), holds, ranges));
+        tables.push((k, out.clone(), holds));
         written.push(out);
     }
     if !written.is_empty() {
@@ -3597,10 +3590,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if let Some(h) = &holds {
                 keep_holds(l, h);
             }
-            let ranges = instances.map(|t| t.3.clone());
-            if let Some(r) = &ranges {
-                l.hold(Box::new(r.clone()));
-            }
             // A bottom level's copy: in its own range again where its structure is built in
             // place (an update always is) and the range is large enough, else in a new one. A
             // top level built before keeps the range it was built with, so a structure built
@@ -3652,15 +3641,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let range_at = range.as_ref().map_or(NONE, |r| r.at as u32);
+            let blas_keep = BlasKeep::from_parts(job.top, &lease, &span, &range);
             if let Some(old) = put(
                 m,
                 job.dest,
                 Structure {
                     resource,
                     gpu,
+                    range_at,
                     size,
                     lease,
                     span,
+                    blas_keep,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
                     build_flags: flags & !0x20,
@@ -3670,7 +3663,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     prev_span,
                     build_gen,
                     range,
-                    ranges,
                     compactable,
                     compacted,
                     updated,
@@ -4440,6 +4432,7 @@ impl StaticCompactions {
         let mut swapped = 0u64;
         let mut from_bytes = 0u64;
         let mut to_bytes = 0u64;
+        let mut old_keeps: Vec<Arc<BlasKeep>> = Vec::new();
         {
             let mut m = map();
             if let Some(m) = m.as_mut() {
@@ -4457,6 +4450,10 @@ impl StaticCompactions {
                     if let Some(old) = s.lease.replace(item.new_lease.clone()) {
                         self.old_leases.push(old);
                     }
+                    let new_keep = BlasKeep::from_parts(false, &s.lease, &s.span, &s.range);
+                    if let Some(old_keep) = std::mem::replace(&mut s.blas_keep, new_keep) {
+                        old_keeps.push(old_keep);
+                    }
                     swapped += 1;
                     from_bytes += item.src_size;
                     to_bytes += item.new_lease.len;
@@ -4471,7 +4468,7 @@ impl StaticCompactions {
             C[C_COMPACTED_FROM].fetch_add(from_bytes, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(to_bytes, Ordering::Relaxed);
         }
-        crate::host::retire((self.keep_resources, self.old_leases));
+        crate::host::retire((self.keep_resources, self.old_leases, old_keeps));
     }
 }
 
@@ -5925,64 +5922,33 @@ mod live_parts_tests {
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
         let buffers = [1u8, 2, 3, 4];
-        let leases = [10u8];
-        let spans = [20u8];
-        let ranges = [30u8, 40];
+        let keeps = [10u8, 20, 30];
         let items = [
-            (
-                true,
-                0x01,
-                0x101,
-                99,
-                &buffers[0],
-                Some(&leases[0]),
-                Some(&spans[0]),
-                Some(&ranges[0]),
-            ),
-            (false, 0x10, 0x110, 1, &buffers[1], None, None, None),
-            (
-                false,
-                0x20,
-                0x220,
-                2,
-                &buffers[2],
-                Some(&leases[0]),
-                None,
-                Some(&ranges[0]),
-            ),
-            (
-                false,
-                0x30,
-                0x330,
-                3,
-                &buffers[3],
-                None,
-                Some(&spans[0]),
-                Some(&ranges[1]),
-            ),
+            (true, 0x01, 0x101, 99, &buffers[0], Some(&keeps[0])),
+            (false, 0x10, 0x110, 1, &buffers[1], None),
+            (false, 0x20, 0x220, 2, &buffers[2], Some(&keeps[1])),
+            (false, 0x30, 0x330, 3, &buffers[3], Some(&keeps[2])),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |r| usize::from(*r));
+        let (table, offsets, buffers, keeps) = live_parts(items, 3, |r| usize::from(*r));
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
-        assert_eq!(leases, [10]);
-        assert_eq!(spans, [20]);
-        assert_eq!(ranges, [30, 40]);
+        assert_eq!(keeps, [20, 30]);
     }
 
     #[test]
     fn live_parts_holds_shared_slab_once_without_dropping_ranges() {
         let slab = 7u8;
-        let ranges = [10u8, 20];
+        let keeps = [10u8, 20];
         let items = [
-            (false, 0x10, 0x110, 1, &slab, None::<&u8>, None::<&u8>, Some(&ranges[0])),
-            (false, 0x20, 0x220, 2, &slab, None, None, Some(&ranges[1])),
+            (false, 0x10, 0x110, 1, &slab, Some(&keeps[0])),
+            (false, 0x20, 0x220, 2, &slab, Some(&keeps[1])),
         ];
-        let (table, offsets, buffers, _, _, ranges) = live_parts(items, 2, |r| usize::from(*r));
+        let (table, offsets, buffers, keeps) = live_parts(items, 2, |r| usize::from(*r));
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220]);
         assert_eq!(offsets, [1, 2]);
         assert_eq!(buffers, [7]);
-        assert_eq!(ranges, [10, 20]);
+        assert_eq!(keeps, [10, 20]);
     }
 
     #[test]

@@ -136,9 +136,18 @@ use crate::object::This;
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+/// the submitting thread looks. Under normal VRAM and staging-slot headroom,
+/// sweeping 1/4 of pages every 8 frames (~32 frames full cycle) with a 60-frame
+/// idle window keeps periodic passes (shadow cascades, probes, decals, occluded
+/// draws) staged instead of evicting and recreating them every 4 frames and
+/// invalidating `MOVED` caches. Under VRAM or staging-slot pressure, both drop
+/// back to 4 frames.
+const IDLE_FRAMES: u64 = 60;
+const SWEEP_FRAMES: u64 = 8;
+const PRESSURE_IDLE_FRAMES: u64 = 4;
+const PRESSURE_SWEEP_FRAMES: u64 = 4;
+/// Frames of inactivity after which an idle thread's per-frame `FrameSet` ends.
+const DEAD_MINE_FRAMES: u64 = 16;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2348,6 +2357,8 @@ fn sweep_table_incremental(
     let_go: N,
     cursor: &AtomicUsize,
     now: u64,
+    idle_frames: u64,
+    any_moved: &mut bool,
     retired: &mut Vec<Ended>,
 ) -> usize {
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
@@ -2368,11 +2379,11 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle_frames >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
-                moved_now();
+                *any_moved = true;
             }
             // (Busy: a making; looked at again next time.)
             let Ok(mut held) = e.kept.try_lock() else { continue };
@@ -2402,26 +2413,48 @@ fn sweep_table_incremental(
     swept
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
-/// the sets of threads that make views no more. Called before a submission
-/// starts, by the thread that submits.
+/// Periodically lets go of kept views no list used recently and of those that
+/// answer no more, and ends the sets of threads that make views no more.
+/// Called before a submission starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    if frame < last + PRESSURE_SWEEP_FRAMES {
+        return;
+    }
+    let under_pressure = crate::cardmem::tight_budget()
+        || heap().is_some_and(|h| {
+            let handed = h.next.load(Relaxed);
+            if handed <= h.slots / 2 {
+                return false;
+            }
+            let free = h.free.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+            handed.saturating_sub(free) > h.slots / 2
+        });
+    let (sweep_interval, idle_frames) = if under_pressure {
+        (PRESSURE_SWEEP_FRAMES, PRESSURE_IDLE_FRAMES)
+    } else {
+        (SWEEP_FRAMES, IDLE_FRAMES)
+    };
+    if frame < last + sweep_interval || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
+    let mut any_moved = false;
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, now, idle_frames, &mut any_moved, &mut retired);
+    }
+    // Publish one `MOVED` bump for all swept keys before `retire_all` stamps
+    // them under `ORDER`, avoiding per-slot cache-line bouncing on `MOVED`.
+    if any_moved {
+        moved_now();
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2430,7 +2463,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle_frames < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
@@ -2453,7 +2486,7 @@ pub(crate) fn sweep() {
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if frame >= mine.framed_in + DEAD_MINE_FRAMES {
             mine.next_set(frame);
         }
     }
